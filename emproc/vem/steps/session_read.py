@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.vem.steps.session_read -- read a Dragonfly session with open-source Python only, list what it
+contains and validate the decoding. Dragonfly is not needed and is never started.
+
+Purpose
+    1. Index the CAIFZ container (emproc.vem.caifz.index_caifz_records) and assign every binary
+       record to the XML element that owns it.
+    2. Decode every image channel (CxvChannel), ROI (CxvVolume_ROI) and multi-ROI
+       (CxvLabeledMultiROI). ROIs and multi-ROIs are decoded to run tables; nothing is kept in
+       memory longer than needed and NO voxel data are written unless an export is requested.
+    3. Report validation evidence (see "Checks"). The format is described in emproc.vem.caifz.
+    4. Optionally export chosen objects to TIFF under work_dir, in exactly the file layout that
+       the Dragonfly export macro produces, so both can be compared by the step
+       `export_compare`.
+
+Checks (written to reader_validation_<tag>.csv; kind = "hard", "control" or "not applicable")
+    hard     structural facts that must hold or the decoding is wrong: the record walk ends at
+             the last byte of the file; number of records == sum of _dataRecordCount in the XML;
+             every array object has record length == <size> * item size; every channel record
+             has nx*ny*nz bytes; every ROI / multi-ROI passes the run-table checks of
+             emproc.vem.caifz (for multi-ROIs these include: live runs sum to the XML attribute
+             TotalLabelSize). Any failed hard check makes the step return 1.
+             If the record walk itself fails (for example on a truncated file) that is recorded
+             as a failed hard check, the tables are still written, and the step returns 1.
+    control  evidence for the voxel layout (x fastest, then y, then z), each with a deliberately
+             wrong layout (x and y swapped) as the control:
+               channel:   correlation between neighbouring voxels along y collapses when swapped;
+               ROI:       mean image grey level inside minus outside the ROI;
+               multi-ROI: fraction of image variance explained by the labels (eta squared).
+             Controls are reported with a heuristic verdict (assumed layout at least 3x stronger
+             than the swapped one, or correlation at least 0.2 higher) and do not change the
+             return value: they depend on image content. They need nx != ny.
+    not applicable  a control that cannot be computed (e.g. a constant image has no
+             correlation); recorded as such, counted neither as passed nor as failed.
+    NOT covered here: agreement with what Dragonfly itself exports (orientation conventions,
+             ValueSlope / ValueOffset). That needs the export made by the macro; see the step
+             `export_compare`.
+
+Inputs (configuration)
+    session.path, session.tag     the session file and the short name used in output file
+                                  names (or --session / --tag on the command line)
+    session_read.label_controls   optional, default 3: number of largest ROIs used for the ROI
+                                  control
+    session_read.export_titles    optional; object titles (exact match) to export as TIFF +
+                                  export_manifest.csv into <work_dir>/session_read/export_<tag>/
+    session_read.macro_file       optional; path of the Dragonfly export macro whose TIFF
+                                  writer is reused. Default: macros/emproc/
+                                  dragonfly_export_session.py next to this package.
+Outputs (<work_dir>/session_read/)
+    session_objects_<tag>.csv     one row per channel, ROI and multi-ROI label: cls, title, guid,
+                                  nx, ny, nz, spacing_x/y/z_nm, representable, label, name, runs,
+                                  voxels, z_first, z_last (0-based slices)
+    reader_validation_<tag>.csv   check, kind, value, expected, passed, note
+    export_<tag>/                 only with export_titles: one TIFF per object + export_manifest.csv
+How to run
+    python -m emproc.vem --config <yaml> --steps session-read
+    python -m emproc.vem --config <yaml> --steps session-read --session <other.ORSSession> --tag other
+Runtime: every channel, ROI and multi-ROI is decoded once, so time scales with the decoded size
+    of the session. Memory: one decoded image channel per distinct grid is kept for the
+    controls, plus about 3 bytes per voxel while a label volume is painted.
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import csv
+import importlib.util
+import json
+import re
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from emproc.vem import caifz
+
+ARRAY_ITEM_BYTES = {"CxvArrayDouble": 8, "CxvArrayUnsignedLong": 4, "CxvArrayFloat": 4, "CxvArrayBool": 1}
+OBJECT_COLUMNS = ["cls", "title", "guid", "nx", "ny", "nz", "spacing_x_nm", "spacing_y_nm", "spacing_z_nm",
+                  "representable", "label", "name", "runs", "voxels", "z_first", "z_last"]
+CHECK_COLUMNS = ["check", "kind", "value", "expected", "passed", "note"]
+EXPORT_KINDS = {caifz.CLASS_CHANNEL: "channel", caifz.CLASS_ROI: "roi", caifz.CLASS_MULTIROI: "multiroi"}
+
+
+def ncorr(a: np.ndarray, b: np.ndarray) -> float:
+    """Pearson correlation computed with element-wise operations only (no BLAS call)."""
+    a = a.astype(np.float64).ravel()
+    b = b.astype(np.float64).ravel()
+    a -= a.mean()
+    b -= b.mean()
+    den = np.sqrt((a * a).sum() * (b * b).sum())
+    return float((a * b).sum() / den) if den > 0 else float("nan")
+
+
+def eta_squared(image: np.ndarray, labels: np.ndarray) -> float:
+    """Fraction of the image variance explained by a label image (0 = none, 1 = all)."""
+    lab = labels.ravel()
+    val = image.ravel()
+    n = np.bincount(lab)
+    s = np.bincount(lab, weights=val)
+    keep = n > 0
+    grand = s.sum() / n.sum()
+    between = float((n[keep] * (s[keep] / n[keep] - grand) ** 2).sum())
+    total = float(((val.astype(np.float64) - grand) ** 2).sum())
+    return between / total if total > 0 else float("nan")
+
+
+def load_macro(cfg):
+    """Import the Dragonfly export macro as a module, to reuse its TIFF writer (one file layout)."""
+    macro = cfg.get("session_read", "macro_file") or (
+        Path(__file__).resolve().parents[3] / "macros" / "emproc" / "dragonfly_export_session.py")
+    if not Path(macro).is_file():
+        raise FileNotFoundError(f"export macro not found: {macro} (set session_read.macro_file)")
+    spec = importlib.util.spec_from_file_location("dragonfly_export_session", macro)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def export_objects(cfg, session, records, objs, export_dir, titles) -> None:
+    """Write the chosen objects as TIFF + manifest in the layout of the Dragonfly export macro."""
+    mod = load_macro(cfg)
+    exp = Path(export_dir)
+    exp.mkdir(parents=True, exist_ok=True)
+    man = []
+    for i, o in enumerate(o for o in objs if o["cls"] in EXPORT_KINDS and o["title"] in titles):
+        nx, ny, nz = o["geom"]["n"]
+        kind = EXPORT_KINDS[o["cls"]]
+        row = dict.fromkeys(mod.MANIFEST_COLUMNS, "")
+        if kind == "channel":
+            arr = caifz.read_caifz_channel(session, records, o)
+        elif kind == "roi":
+            arr = caifz.runs_to_volume(*caifz.read_caifz_roi_runs(session, records, o), 1, (nz, ny, nx))
+        else:
+            b, e, lab = caifz.read_caifz_multiroi_runs(session, records, o)
+            arr = caifz.runs_to_volume(b, e, lab, (nz, ny, nx))
+            names = caifz.read_caifz_label_names(session, records, o)
+            row.update(label_names=json.dumps(names), label_numbers=json.dumps(sorted(names)))
+        sp = [v * 1e-9 for v in o["geom"]["spacing_nm"]]
+        name = f"{kind}_{i:03d}_{mod.safe_name(o['title'])}_{o['guid'][:8]}.tif"
+        row.update(kind=kind, index=i, title=o["title"], guid=o["guid"] + o["cls"], class_name=o["cls"],
+                   nx=nx, ny=ny, nz=nz, nt=1, spacing_x=sp[0], spacing_y=sp[1], spacing_z=sp[2],
+                   spacing_unit_assumed="metre", dtype=str(arr.dtype), output_file=name, status="exported",
+                   array_route="open-source reader (emproc session_read)",
+                   nonzero_voxels_in_array=int(np.count_nonzero(arr)))
+        row["file_bytes"] = mod.write_tiff(str(exp / name), arr, sp, dict(kind=kind, title=o["title"], guid=o["guid"]),
+                                           kind != "channel")
+        man.append(row)
+        print(f"exported {kind} '{o['title']}' -> {exp / name}")
+    with open(exp / mod.MANIFEST_NAME, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=mod.MANIFEST_COLUMNS)
+        w.writeheader()
+        w.writerows(man)
+    missing = sorted(set(titles) - {r["title"] for r in man})
+    if missing:
+        print("titles not found in the session:", missing)
+
+
+def run(cfg) -> int:
+    """Decode the session, write the object catalogue and the validation table.
+
+    Returns 1 if any hard check failed, else 0.
+    """
+    session, tag = cfg.session_path, cfg.session_tag
+    out_dir = cfg.out_dir("session_read")
+    n_controls = cfg.get("session_read", "label_controls", 3)
+    checks: list[dict] = []
+    rows: list[dict] = []
+
+    def check(name, kind, value, expected, passed, note=""):
+        checks.append(dict(check=name, kind=kind, value=value, expected=expected, passed=bool(passed), note=note))
+        print(f"  [{'ok ' if passed else 'FAIL'}] ({kind}) {name}: {value} (expected {expected}) {note}")
+
+    def write_tables() -> int:
+        pd.DataFrame(rows, columns=OBJECT_COLUMNS).to_csv(out_dir / f"session_objects_{tag}.csv", index=False)
+        pd.DataFrame(checks, columns=CHECK_COLUMNS).to_csv(out_dir / f"reader_validation_{tag}.csv", index=False)
+        hard = [c for c in checks if c["kind"] == "hard"]
+        control = [c for c in checks if c["kind"] == "control"]
+        print(f"hard checks {sum(c['passed'] for c in hard)}/{len(hard)} passed; "
+              f"controls {sum(c['passed'] for c in control)}/{len(control)} passed")
+        print(f"wrote {out_dir / f'session_objects_{tag}.csv'} and {out_dir / f'reader_validation_{tag}.csv'}")
+        return 0 if all(c["passed"] for c in hard) else 1
+
+    # ------------------------------------------------------------------ container
+    t0 = time.time()
+    idx = caifz.read_caifz_index(session)
+    root = caifz.parse_caifz_xml(idx["xml"])
+    print(f"session: {session}\nformat version {idx['version']}, application {root.attrib.get('Version')}, "
+          f"saved {root.attrib.get('SaveDate')}, {idx['file_bytes'] / 2**30:.2f} GiB")
+    try:
+        records = caifz.index_caifz_records(session)     # raises if the walk does not end at the last byte
+    except (ValueError, EOFError) as err:
+        check("record walk ends at end of file", "hard", type(err).__name__, idx["file_bytes"], False, str(err)[:200])
+        return write_tables()
+    declared = sum(int(v) for v in re.findall(r'_dataRecordCount="(\d+)"', idx["xml"]))
+    print(f"indexed {len(records)} records in {time.time() - t0:.1f} s")
+    check("record walk ends at end of file", "hard", records[-1]["end"] if records else 0, idx["file_bytes"],
+          (records[-1]["end"] if records else 0) == idx["file_bytes"])
+    check("records == sum of _dataRecordCount", "hard", len(records), declared, len(records) == declared)
+    if len(records) != declared:
+        return write_tables()                            # records cannot be assigned to objects
+    objs = caifz.caifz_objects(root, records)
+
+    n_arr = n_bad = 0
+    for o in objs:
+        isz = ARRAY_ITEM_BYTES.get(o["cls"])
+        size = o["obj"].findtext("size")
+        if isz and size is not None and ("(self)", 0) in o["rec"]:
+            n_arr += 1
+            n_bad += records[o["rec"][("(self)", 0)]]["raw_len"] != int(size) * isz
+    check("array objects with record length == size * item size", "hard", n_arr - n_bad, n_arr, n_bad == 0)
+
+    # ------------------------------------------------------------------ channels
+    channels = [o for o in objs if o["cls"] == caifz.CLASS_CHANNEL]
+    images: dict[tuple, np.ndarray] = {}              # grid -> decoded image, kept for the label controls
+    for o in channels:
+        nx, ny, nz = o["geom"]["n"]
+        base = dict(cls=o["cls"], title=o["title"], guid=o["guid"], nx=nx, ny=ny, nz=nz,
+                    spacing_x_nm=o["geom"]["spacing_nm"][0], spacing_y_nm=o["geom"]["spacing_nm"][1],
+                    spacing_z_nm=o["geom"]["spacing_nm"][2], representable=o["obj"].attrib.get("isRepresentable"))
+        try:
+            img = caifz.read_caifz_channel(session, records, o)
+        except Exception as err:
+            check(f"channel '{o['title']}' decodes", "hard", type(err).__name__, "array (nz, ny, nx)", False, str(err)[:120])
+            continue
+        check(f"channel '{o['title']}' {nx}x{ny}x{nz} shape", "hard", "x".join(map(str, img.shape[::-1])),
+              f"{nx}x{ny}x{nz}", img.shape == (nz, ny, nx))
+        rows.append(dict(base, label=None, name=None, runs=None, voxels=int(img.size), z_first=0, z_last=nz - 1))
+        s = img[nz // 2]
+        cx, cy = ncorr(s[:, 1:], s[:, :-1]), ncorr(s[1:], s[:-1])
+        note = f"x {cx:.3f}, y {cy:.3f}" + (f", z {ncorr(img[nz // 2], img[nz // 2 - 1]):.3f}" if nz > 1 else "")
+        if not np.isfinite(cy):
+            # a constant slice has no defined correlation: the control cannot be applied, which is
+            # neither a pass nor a failure
+            check(f"channel '{o['title']}' y-neighbour correlation vs swapped layout", "not applicable",
+                  "undefined", "n/a", True, f"slice {nz // 2}: min {int(s.min())}, max {int(s.max())}")
+        elif nx != ny:
+            alt = img.reshape(nz, nx, ny)[nz // 2]     # control: x and y swapped
+            c_slow = ncorr(alt[1:], alt[:-1])
+            check(f"channel '{o['title']}' y-neighbour correlation vs swapped layout", "control",
+                  f"{cy:.3f} vs {c_slow:.3f}", "assumed >= swapped + 0.2", cy >= c_slow + 0.2, note)
+        if nz > 1 and (nx, ny, nz) not in images:
+            images[(nx, ny, nz)] = img
+
+    # ------------------------------------------------------------------ ROIs and multi-ROIs
+    t0 = time.time()
+    rois = [o for o in objs if o["cls"] == caifz.CLASS_ROI]
+    multis = [o for o in objs if o["cls"] == caifz.CLASS_MULTIROI]
+    roi_fail, multi_fail, n_empty = [], [], 0
+    roi_sizes = []
+    for o in rois + multis:
+        nx, ny, nz = o["geom"]["n"]
+        sl = nx * ny
+        base = dict(cls=o["cls"], title=o["title"], guid=o["guid"], nx=nx, ny=ny, nz=nz,
+                    spacing_x_nm=o["geom"]["spacing_nm"][0], spacing_y_nm=o["geom"]["spacing_nm"][1],
+                    spacing_z_nm=o["geom"]["spacing_nm"][2], representable=o["obj"].attrib.get("isRepresentable"))
+        try:
+            if o["cls"] == caifz.CLASS_ROI:
+                b, e = caifz.read_caifz_roi_runs(session, records, o)
+                vox = int((e - b + 1).sum())
+                rows.append(dict(base, label=int(o["obj"].findtext("Label") or 0), name=None, runs=int(b.size), voxels=vox,
+                                 z_first=int(b[0] // sl) if b.size else None, z_last=int(e[-1] // sl) if b.size else None))
+                roi_sizes.append((vox, o))
+            else:
+                b, e, lab = caifz.read_caifz_multiroi_runs(session, records, o)
+                names = caifz.read_caifz_label_names(session, records, o)
+                ln = e - b + 1
+                if b.size == 0:
+                    n_empty += 1
+                    rows.append(dict(base, label=None, name="(empty)", runs=0, voxels=0, z_first=None, z_last=None))
+                for v in np.unique(lab):
+                    m = lab == v
+                    rows.append(dict(base, label=int(v), name=names.get(int(v)), runs=int(m.sum()), voxels=int(ln[m].sum()),
+                                     z_first=int(b[m].min() // sl), z_last=int(e[m].max() // sl)))
+        except Exception as err:
+            (roi_fail if o["cls"] == caifz.CLASS_ROI else multi_fail).append(f"{o['title']}: {type(err).__name__}: {err}")
+    print(f"decoded {len(rois)} ROIs and {len(multis)} multi-ROIs in {time.time() - t0:.1f} s")
+    check("ROIs passing the run-table checks", "hard", len(rois) - len(roi_fail), len(rois), not roi_fail, "; ".join(roi_fail)[:200])
+    check("multi-ROIs passing the tree / TotalLabelSize checks", "hard", len(multis) - len(multi_fail), len(multis),
+          not multi_fail, (f"{n_empty} empty; " if n_empty else "") + "; ".join(multi_fail)[:200])
+
+    # ------------------------------------------------------------------ label layout controls
+    for vox, o in sorted(roi_sizes, key=lambda t: -t[0]):
+        if n_controls <= 0:
+            break
+        nx, ny, nz = o["geom"]["n"]
+        img = images.get((nx, ny, nz))
+        if img is None or nx == ny or caifz.is_undo_buffer(o):
+            continue
+        n_controls -= 1
+        b, e = caifz.read_caifz_roi_runs(session, records, o)
+        diffs = []
+        for shape, back in (((nz, ny, nx), None), ((nz, nx, ny), (0, 2, 1))):
+            m = caifz.runs_to_volume(b, e, 1, shape).astype(bool)
+            m = m if back is None else m.transpose(back)
+            zs = np.nonzero(m.reshape(nz, -1).any(axis=1))[0]
+            sub, ms = img[zs], m[zs]
+            diffs.append(float(sub[ms].mean()) - float(sub[~ms].mean()))
+        check(f"ROI '{o['title']}' grey level inside minus outside, assumed vs swapped", "control",
+              f"{diffs[0]:+.2f} vs {diffs[1]:+.2f}", "|assumed| >= 3 x |swapped|", abs(diffs[0]) >= 3 * abs(diffs[1]),
+              f"{vox} voxels")
+    full = [o for o in multis if int(o["obj"].attrib["TotalLabelSize"]) == int(np.prod(o["geom"]["n"]))
+            and tuple(o["geom"]["n"]) in images and o["geom"]["n"][0] != o["geom"]["n"][1]
+            and not caifz.is_undo_buffer(o)]
+    if full:
+        o = full[-1]                                   # the last full-coverage multi-ROI stored in the file
+        nx, ny, nz = o["geom"]["n"]
+        b, e, lab = caifz.read_caifz_multiroi_runs(session, records, o)
+        img = images[(nx, ny, nz)]
+        eta = [eta_squared(img, caifz.runs_to_volume(b, e, lab, (nz, ny, nx))),
+               eta_squared(img, caifz.runs_to_volume(b, e, lab, (nz, nx, ny)).transpose(0, 2, 1))]
+        check(f"multi-ROI '{o['title']}' image variance explained by labels, assumed vs swapped", "control",
+              f"{eta[0]:.4f} vs {eta[1]:.4f}", "assumed >= 3 x swapped", eta[0] >= 3 * eta[1])
+
+    # ------------------------------------------------------------------ optional local export
+    titles = cfg.get("session_read", "export_titles", [])
+    if titles:
+        export_objects(cfg, session, records, objs, out_dir / f"export_{tag}", titles)
+
+    # ------------------------------------------------------------------ tables
+    print(f"objects: {len(channels)} channels, {len(rois)} ROIs, {len(multis)} multi-ROIs")
+    return write_tables()

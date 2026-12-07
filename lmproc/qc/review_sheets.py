@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.qc.review_sheets -- blinded visual-review contact sheets, rounds 1 and 2 (step review-sheets).
+
+Purpose
+    Render the coded images drawn by review-select. No item id, treatment, flag or date is printed, so scoring
+    is blind; reference images are mixed in and are not distinguishable by layout.
+    Round 1: 6 coded items per sheet, 3 panels each:
+      1. displayed channel, auto-scaled (p1 .. max(p99.9, p1 + 10 robust SD)), grey, with calibrated scale bar;
+      2. the same channel on the CONTROL scale: background-subtracted, black = 0, white >= 2 x pooled reference p99.9
+         (only where an absolute threshold exists; otherwise the panel says so);
+      3. additive merge of all fluorescence channels (blue, cyan, green, yellow, red, far-red = magenta), each auto-scaled.
+      Panels are area-averaged to 300 px.
+    Round 2: 8 coded items per sheet, 2 panels each: (1) displayed channel auto-scaled with calibrated scale bar;
+      (2) additive merge of all fluorescence channels. Panels are area-averaged to 280 px.
+    Z stacks and time series are shown as maximum-intensity projections.
+Inputs
+    round 1: <work>/review/render_list.csv (code, item_id, tif_path, display_channel, fl_channels, um_per_px,
+             population_item, signal_units, ctrl_pooled_p99_9) and <qc>/intensity/per_image_channel_metrics.csv
+             (background, exposure)
+    round 2: <work>/review/render_list_round2.csv (code, item_id, tif_path, display_channel, fl_channels, um_per_px)
+Outputs
+    round 1: <work>/review/sheets/sheet_NN.png, <work>/review/render_log.csv
+    round 2: <work>/review/sheets2/sheet_NN.png, <work>/review/render_log_round2.csv
+Exit code
+    0 every coded item was rendered with its calibrated scale bar; 1 an item could not be rendered ('ERROR ...') or
+    its scale bar could not be drawn ('scale bar missing: <reason>', for example an unknown pixel size): such rows of
+    the render log are not 'ok' and are counted as errors; 2 --work inside the code repository.
+Parameters
+    --round 1|2, --work DIR (folder that holds review/, as written by review-select --out <work>/review),
+    --qc DIR (round 1)
+How to run
+    python -m lmproc.qc review-sheets --round 1 --work <work folder> --qc <qc folder>
+    python -m lmproc.qc review-sheets --round 2 --work <work folder>
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+from improc import provenance as _prov   # disclosed provenance record in metadata (docs/PROVENANCE.md)
+
+
+def _fonts():
+    from PIL import ImageFont
+    from matplotlib import font_manager
+    return (ImageFont.truetype(font_manager.findfont("DejaVu Sans"), 15), ImageFont.truetype(font_manager.findfont("DejaVu Sans"), 12))
+
+
+def render_round1(WS: str, QC: str) -> list:
+    """Round-1 sheets from <WS>/review/render_list.csv; returns the render log (list of dicts)."""
+    import tifffile
+    from PIL import Image, ImageDraw
+    if not os.path.isdir(QC):
+        raise SystemExit(f"QC folder not found: {QC}")
+    font, fsm = _fonts()
+    P = 300; PER_SHEET = 6
+    COL = {"blue": (0.2, 0.4, 1), "cyan": (0, 1, 1), "green": (0, 1, 0), "yellow": (1, 1, 0), "red": (1, 0, 0), "farred": (1, 0, 1)}
+    from lmproc.qc.schema import ID_DTYPES                       # item ids are text
+    rl = pd.read_csv(os.path.join(WS, "review", "render_list.csv"), dtype=ID_DTYPES)
+    met = pd.read_csv(os.path.join(QC, "intensity", "per_image_channel_metrics.csv"), low_memory=False, dtype=ID_DTYPES)
+    met["channel"] = met["channel"].astype(str)
+    def cyx_mip(path):
+        """Return (C, Y, X) array: max projection over every axis other than C, Y, X."""
+        with tifffile.TiffFile(path) as tf:
+            s = tf.series[0]; a = s.asarray(); ax = s.axes
+        for i in reversed(range(len(ax))):
+            if ax[i] not in "CYX": a = a.max(axis=i)
+        ax = "".join(c for c in ax if c in "CYX")
+        if "C" not in ax: a = a[None]; ax = "C" + ax
+        return np.transpose(a, [ax.index(c) for c in "CYX"])
+    def robust(a):
+        lo = float(np.percentile(a, 1)); med = float(np.median(a)); below = a[a <= med]
+        sd = 1.4826 * float(np.median(np.abs(below - np.median(below)))) if below.size else 0.0
+        hi = max(float(np.percentile(a, 99.9)), lo + 10 * max(sd, 1e-6), lo + 1)
+        return lo, hi
+    def small(a01):
+        im = Image.fromarray((np.clip(a01, 0, 1) * 255).astype(np.uint8)); return im.resize((P, P), Image.BOX)
+    def nice(x):
+        for v in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000):
+            if v >= x: return v
+        return 5000
+    os.makedirs(os.path.join(WS, "review", "sheets"), exist_ok=True)
+    log = []; strips = []
+    for r in rl.itertuples():
+        t0 = time.time(); rec = dict(code=r.code, item_id=r.item_id, status="ok")
+        try:
+            a = cyx_mip(r.tif_path); C, H, W = a.shape; c = int(r.display_channel)
+            fl = json.loads(r.fl_channels)
+            m = met[(met.item_id == r.item_id) & (met.channel == str(c))]
+            rec["raw_max_matches_metrics"] = bool(len(m) and float(m.raw_max.max()) == float(a[c].max()))
+            ch = a[c].astype(np.float32); lo, hi = robust(ch)
+            p1 = small((ch - lo) / (hi - lo)).convert("RGB")
+            # panel 2: control scale
+            T = r.ctrl_pooled_p99_9; p2 = Image.new("RGB", (P, P), (40, 40, 40)); d2 = ImageDraw.Draw(p2)
+            if isinstance(r.signal_units, str) and pd.notna(T) and len(m):
+                mm = m[m.population == r.population_item] if (m.population == r.population_item).any() else m
+                bg = float(mm.background.iloc[0]); Tc = float(T)
+                if r.signal_units.startswith("counts per"):
+                    ex = float(mm.exposure_s.iloc[0]); Tc = Tc * ex
+                if np.isfinite(Tc) and Tc > 0:
+                    p2 = small((ch - bg) / (2 * Tc)).convert("RGB"); rec["control_scale_T_counts"] = Tc; rec["frac_px_above_T"] = float(((ch - bg) > Tc).mean())
+                else: d2.text((10, 140), "no control scale", font=fsm, fill=(200, 200, 200))
+            else: d2.text((10, 140), "no absolute control scale", font=fsm, fill=(200, 200, 200))
+            # panel 3: merge
+            rgb = np.zeros((H, W, 3), np.float32)
+            for ci, k in fl:
+                x = a[int(ci)].astype(np.float32); l2, h2 = robust(x); x = np.clip((x - l2) / (h2 - l2), 0, 1)
+                for j in range(3): rgb[..., j] += x * COL[k][j]
+            p3 = Image.fromarray((np.clip(rgb, 0, 1) * 255).astype(np.uint8)).resize((P, P), Image.BOX)
+            # scale bar on panel 1
+            try:
+                um = float(r.um_per_px) * (W / P); bar_um = nice(0.2 * P * um) if 0.2 * P * um <= 5000 else 5000
+                bar_um = max(v for v in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000) if v <= 0.3 * P * um) if 0.3 * P * um >= 1 else 1
+                bpx = int(round(bar_um / um)); d1 = ImageDraw.Draw(p1); d1.rectangle([P - 12 - bpx, P - 16, P - 12, P - 11], fill=(255, 255, 255))
+                d1.text((P - 12 - bpx, P - 34), f"{bar_um} \u00b5m", font=fsm, fill=(255, 255, 255)); rec["scale_bar_um"] = bar_um
+            except Exception as e:              # no calibrated scale bar: the row must not stay 'ok'
+                rec["scale_bar_um"] = None; rec["status"] = f"scale bar missing: {type(e).__name__}: {str(e)[:100]}"
+            strip = Image.new("RGB", (3 * P + 70, P + 4), (0, 0, 0)); ds = ImageDraw.Draw(strip)
+            ds.text((6, 8), r.code, font=font, fill=(255, 255, 0))
+            for j, pim in enumerate((p1, p2, p3)): strip.paste(pim, (70 + j * P, 2))
+            strips.append(strip)
+        except Exception as e:
+            rec["status"] = "ERROR " + type(e).__name__ + ": " + str(e)[:120]
+            strip = Image.new("RGB", (3 * P + 70, P + 4), (60, 0, 0)); ImageDraw.Draw(strip).text((6, 8), r.code + " render error", font=font, fill=(255, 255, 0)); strips.append(strip)
+        rec["seconds"] = round(time.time() - t0, 1); log.append(rec)
+        if len(strips) == PER_SHEET or r.Index == len(rl) - 1:
+            n = (r.Index // PER_SHEET) + 1
+            sheet = Image.new("RGB", (3 * P + 70, 24 + len(strips) * (P + 4)), (0, 0, 0)); d = ImageDraw.Draw(sheet)
+            d.text((70, 4), "channel, auto-scaled", font=fsm, fill=(255, 255, 255)); d.text((70 + P, 4), "same channel, control scale (white >= 2x ref p99.9)", font=fsm, fill=(255, 255, 255)); d.text((70 + 2 * P, 4), "merge of fluorescence channels", font=fsm, fill=(255, 255, 255))
+            for j, s_ in enumerate(strips): sheet.paste(s_, (0, 24 + j * (P + 4)))
+            sheet.save(os.path.join(WS, "review", "sheets", f"sheet_{n:02d}.png")); strips = []
+            _prov.embed_png(os.path.join(WS, "review", "sheets", f"sheet_{n:02d}.png"), "lmproc", "qc.review-sheets")
+        pd.DataFrame(log).to_csv(os.path.join(WS, "review", "render_log.csv"), index=False)
+    print("rendered", len(log), "errors", sum(1 for x in log if x["status"] != "ok"))
+    return log
+
+
+def render_round2(WS: str) -> list:
+    """Round-2 sheets from <WS>/review/render_list_round2.csv; returns the render log (list of dicts)."""
+    import tifffile
+    from PIL import Image, ImageDraw
+    font, fsm = _fonts()
+    P = 280; PER_SHEET = 8
+    COL = {"blue": (0.2, 0.4, 1), "cyan": (0, 1, 1), "green": (0, 1, 0), "yellow": (1, 1, 0), "red": (1, 0, 0), "farred": (1, 0, 1)}
+    from lmproc.qc.schema import ID_DTYPES                       # item ids are text
+    rl = pd.read_csv(os.path.join(WS, "review", "render_list_round2.csv"), dtype=ID_DTYPES)
+    def cyx_mip(path):
+        with tifffile.TiffFile(path) as tf:
+            s = tf.series[0]; a = s.asarray(); ax = s.axes
+        for i in reversed(range(len(ax))):
+            if ax[i] not in "CYX": a = a.max(axis=i)
+        ax = "".join(c for c in ax if c in "CYX")
+        if "C" not in ax: a = a[None]; ax = "C" + ax
+        return np.transpose(a, [ax.index(c) for c in "CYX"])
+    def robust(a):
+        lo = float(np.percentile(a, 1)); med = float(np.median(a)); below = a[a <= med]
+        sd = 1.4826 * float(np.median(np.abs(below - np.median(below)))) if below.size else 0.0
+        return lo, max(float(np.percentile(a, 99.9)), lo + 10 * max(sd, 1e-6), lo + 1)
+    def small(a01): return Image.fromarray((np.clip(a01, 0, 1) * 255).astype(np.uint8)).resize((P, P), Image.BOX)
+    out = os.path.join(WS, "review", "sheets2"); os.makedirs(out, exist_ok=True)
+    log = []; strips = []
+    for r in rl.itertuples():
+        t0 = time.time(); rec = dict(code=r.code, item_id=r.item_id, status="ok")
+        try:
+            a = cyx_mip(r.tif_path); C, H, W = a.shape; c = int(r.display_channel); fl = json.loads(r.fl_channels)
+            ch = a[c].astype(np.float32); lo, hi = robust(ch); p1 = small((ch - lo) / (hi - lo)).convert("RGB")
+            rgb = np.zeros((H, W, 3), np.float32)
+            for ci, k in fl:
+                x = a[int(ci)].astype(np.float32); l2, h2 = robust(x); x = np.clip((x - l2) / (h2 - l2), 0, 1)
+                for j in range(3): rgb[..., j] += x * COL[k][j]
+            p3 = Image.fromarray((np.clip(rgb, 0, 1) * 255).astype(np.uint8)).resize((P, P), Image.BOX)
+            try:
+                um = float(r.um_per_px) * (W / P)
+                bar_um = max([v for v in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000) if v <= 0.3 * P * um] or [1])
+                bpx = int(round(bar_um / um)); d1 = ImageDraw.Draw(p1); d1.rectangle([P - 12 - bpx, P - 16, P - 12, P - 11], fill=(255, 255, 255))
+                d1.text((P - 12 - bpx, P - 34), f"{bar_um} \u00b5m", font=fsm, fill=(255, 255, 255)); rec["scale_bar_um"] = bar_um
+            except Exception as e:              # no calibrated scale bar: the row must not stay 'ok'
+                rec["scale_bar_um"] = None; rec["status"] = f"scale bar missing: {type(e).__name__}: {str(e)[:100]}"
+            strip = Image.new("RGB", (2 * P + 70, P + 4), (0, 0, 0)); ImageDraw.Draw(strip).text((6, 8), r.code, font=font, fill=(255, 255, 0))
+            strip.paste(p1, (70, 2)); strip.paste(p3, (70 + P, 2)); strips.append(strip)
+        except Exception as e:
+            rec["status"] = "ERROR " + type(e).__name__ + ": " + str(e)[:120]
+            strip = Image.new("RGB", (2 * P + 70, P + 4), (60, 0, 0)); ImageDraw.Draw(strip).text((6, 8), r.code + " error", font=font, fill=(255, 255, 0)); strips.append(strip)
+        rec["seconds"] = round(time.time() - t0, 1); log.append(rec)
+        if len(strips) == PER_SHEET or r.Index == len(rl) - 1:
+            n = (r.Index // PER_SHEET) + 1
+            sheet = Image.new("RGB", (2 * P + 70, 24 + len(strips) * (P + 4)), (0, 0, 0)); d = ImageDraw.Draw(sheet)
+            d.text((70, 4), "channel, auto-scaled", font=fsm, fill=(255, 255, 255)); d.text((70 + P, 4), "merge of fluorescence channels", font=fsm, fill=(255, 255, 255))
+            for j, s_ in enumerate(strips): sheet.paste(s_, (0, 24 + j * (P + 4)))
+            sheet.save(os.path.join(out, f"sheet_{n:02d}.png")); strips = []
+            _prov.embed_png(os.path.join(out, f"sheet_{n:02d}.png"), "lmproc", "qc.review-sheets")
+        pd.DataFrame(log).to_csv(os.path.join(WS, "review", "render_log_round2.csv"), index=False)
+    print("rendered", len(log), "errors", sum(1 for x in log if x["status"] != "ok"))
+    return log
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m lmproc.qc review-sheets", description="Blinded visual-review contact sheets.")
+    ap.add_argument("--round", type=int, choices=(1, 2), required=True)
+    ap.add_argument("--work", required=True, help="folder that holds review/ (render_list*.csv from review-select)")
+    ap.add_argument("--qc", default=None, help="QC folder (round 1: intensity/per_image_channel_metrics.csv)")
+    a = ap.parse_args(argv)
+    from lmproc.qc.guards import refuse_inside_repository
+    refuse_inside_repository({"--work (output <work>/review/sheets*)": a.work})
+    if a.round == 1:
+        if not a.qc:
+            ap.error("--qc is required for round 1")
+        log = render_round1(a.work, a.qc)
+    else:
+        log = render_round2(a.work)
+    return 1 if any(x["status"] != "ok" for x in log) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

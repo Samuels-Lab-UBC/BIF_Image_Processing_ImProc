@@ -1,0 +1,12 @@
+# Reviewed hits of tools/check_private_refs.py (format: see the header of that file).
+# Each entry was read and is not a private reference. Only hits of the built-in checks (absolute paths and
+# e-mail addresses) are recorded here. Hits of a private deny-list are recorded with that list, outside this
+# repository, and passed to the tool with --reviewed.
+# pip requirement syntax ("name @ git+https://..."), which the e-mail pattern matches
+docs/INSTALL.md	e-mail address	020d8001199539258e03d40d6f03f0768e70cd25c4cb7c04da487e30f84772cc
+pyproject.toml	e-mail address	9edbe5a887aad271a1da4a988aaa3c1fe34d86d0ae1198839b89552a59f78a74
+# a regular expression for a time stamp ("T\d\d:" reads as a drive letter followed by a separator)
+tests/improc/test_provenance.py	absolute path	3b7e67a0b7ec459baae39eab6f416e58a5b7a2a8e63f218333c859d882ae4a79
+# the example of a short folder on a Windows drive
+RUNNING.md	absolute path	476cd555b7a17b243c01936d912a86d80344fd2b8c112ae3432c91d454e3cfdd
+docs/INSTALL.md	absolute path	c21fb3a164dfcb0f0f45242e8fb3ebb761104fc26797a2c2a8572c48f3746696

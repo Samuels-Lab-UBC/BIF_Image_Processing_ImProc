@@ -1,0 +1,79 @@
+# vEmProc (emproc.vem) handover
+
+Read this first. Last updated 2026-12-06.
+
+## State
+
+1. vEmProc (`emproc.vem`, emproc 1.0.0): ten steps (see `WORKFLOW.md`), run as `python -m emproc.vem`; the former
+   command `python -m emproc` is kept as a deprecated alias. Readers for MRC, the depth-resampling sidecar,
+   the Dragonfly session container and binary STL.
+2. Tests: 136 unit tests on synthetic inputs only (`tests/emproc/vem`, generators in `synth.py`), all passing in the
+   pinned environment: session container and run tables (`test_caifz`, 24), command line and configuration checks
+   (`test_cli`, 25), MRC, depth-resampling sidecar, noise and STL readers (`test_readers`, 15), the `session-read` step
+   with its hard checks and layout controls (`test_session_read`, 9), the other steps (`test_steps`, 32), the
+   export macro outside Dragonfly, against a stand-in object model, with `export-compare` on its output
+   (`test_macro`, 12), and the failure paths: a truncated or unreadable volume, a missing or wrong-length sidecar, an
+   unrequested session and a zero-filled resampled volume each end a run with exit code 1
+   (`test_failure_paths`, 19). The private-reference check has 10 tests of its own in `tests/tools`.
+3. Validation on real data is done outside this repository. What may be said here: before 1.0.0, all steps except
+   `export-compare` were run on real acquisition files and sessions, and their tables were identical to those of the
+   earlier implementation from which this package was ported, apart from intended changes (file names, generic
+   wording, rows that were specific to one study). `session-read` passed every hard check and layout control on
+   sessions of container formats 1619, 1627 and 2063. `mesh` was run on one mesh exported by Dragonfly.
+   Release-candidate test, 2026-12-06, Dragonfly 2027.1.0.2243 (bundled Python 3.14.3), one real session of container
+   format 1619: the export macro ran inside Dragonfly for the first time and exported 120 objects with 0 errors and
+   0 voxel-count mismatches (undo buffers left out by setting). `export-compare`: 119 of 119 exported objects that
+   are stored in the session were voxel-identical to the reader's decoding. The 120th was a channel that Dragonfly
+   creates at load time (`volume_roi_channel <title>`, marked not representable, absent from the session file);
+   since then such objects are reported as runtime-only and do not fail the step. `morpho`: voxel counts of 57 of 57
+   labels and regions equal the counts Dragonfly returned; `mesh`: enclosed volume of Dragonfly's STL / decoded
+   voxels = 1.000041. A second session (container 2063) passed hard checks 12/12 and layout controls 10/10. The TIFF
+   export of `session-read` has run on synthetic data only.
+4. Not yet built: registration and stripe removal, denoising, segmentation training and inference, evaluation against a
+   gold standard. The protocol for comparing denoisers is written (`DENOISING_EVALUATION.md`) but no step implements it.
+5. The light-microscopy arm is `lmproc/` (see `docs/lmproc/HANDOVER.md`).
+6. Layout (2026-11-29): the volume-EM code moved from `emproc/` to the subpackage `emproc/vem/` without any change
+   of behaviour (see `CHANGELOG.md`). The two-dimensional SEM arm, SEmProc (`emproc/sem/`), is a
+   sibling subpackage; `python -m emproc --arms` lists the arms that are installed.
+
+## Known gaps
+
+- The Dragonfly export macro (`macros/emproc`) has been run inside one Dragonfly version (2027.1.0.2243) only.
+- Session reader: image channels other than unsigned 8-bit, rotated objects and time series are not handled; the older
+  container type (`ORSZ`) is not read (the steps say so in one line).
+- Surface areas come from marching cubes (Lewiner case table) and are not matched to Dragonfly's estimator: on eight
+  real labels they were 0.03 % below to 2.2 % above Dragonfly's printed values (the classic case table reproduces the
+  two largest differences), and 18 % above for one label whose printed value excluded an enclosed label. Volumes and
+  voxel counts agree exactly.
+- Memory: about 14.3 GiB peak on a session whose label images have about 0.66 billion voxels (`session-read`,
+  `morpho`, `traced`).
+- `morpho` does not yet take a mesh as a second surface estimate; `mesh` compares enclosed volume and bounding box only.
+- `pip install .` builds the package (`pyproject.toml`, distribution `improc-microscopy`), but the configuration
+  templates are not package data, so a pipeline is run from a clone of the repository (see `../../../emproc/vem/README.md`).
+
+## How to resume
+
+1. Create the environment and run the tests (`../../../emproc/vem/README.md`, "Install").
+2. Read `WORKFLOW.md` (what each step does and writes), then the header of the module you will change.
+3. A new step is one module in `emproc/vem/steps/` with `run(cfg) -> int`, an entry in the registry
+   (`emproc/vem/steps/__init__.py`), its keys in `emproc/vem/config.py` and in the template, a synthetic generator in
+   `tests/emproc/vem/synth.py` if it needs a new input type, and tests.
+4. Changes arrive by pull request. Before opening one: the tests and a `CHANGELOG.md` entry (a maintainer runs the
+   private-reference check before merging; it needs a term list that is not public).
+
+## Rules for anyone continuing
+
+See `../../../agents/README.md`. In short: generic code only, synthetic tests only, configuration outside the repository, pull
+requests only, and the tests before every pull request.
+
+## Roadmap
+
+| Next step | Needs |
+|---|---|
+| `register`: slice registration and stripe suppression on physical slices | raw slices |
+| `resample`: open implementation of the depth resampling described by the sidecar | raw slices |
+| `denoise` and `denoise-eval`: candidates and measures of `DENOISING_EVALUATION.md` | raw slices, a GPU environment |
+| `segment`, `evaluate`: training on traced slices only, scoring against densely annotated blocks | annotated blocks |
+| Surface-area estimator that can be matched to other software | a reference implementation or table |
+
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060

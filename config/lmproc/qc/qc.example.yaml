@@ -1,0 +1,72 @@
+# qc.example.yaml -- configuration template of the lmproc.qc steps (lmproc.qc.config).
+#
+# Copy this file OUTSIDE the repository, fill it in there, and pass it with --config to the steps that need it:
+#   python -m lmproc.qc intensity-flags --qc <qc folder> --config <your copy>
+# Every key is listed with its generic default. Keys set to null are REQUIRED by the steps named in the comment and
+# are refused until they hold a value (choose an integer and record it with the results: the seeds make the blinded
+# review sets, the Monte Carlo permutation test and the averaged documents reproducible).
+# Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+
+vocabulary:
+  # values of column reference_class (table 04) that mark reference images: never treated, used as background
+  reference_classes: ["negative control", "untreated tissue", "unstained, same session"]
+  # value of reference_class that marks a positive control: evaluated like a treated image, never a reference
+  positive_control_class: "positive control (never used as background)"
+
+intensity:
+  # channel families (column ch_family) whose absolute signal is never exposure-normalised (photon counting):
+  # in tiers A-, B-, C- they get the ratio criterion only
+  families_without_exposure_normalisation: ["LASX"]
+
+review:
+  seed_round1: null                   # REQUIRED by review-select --round 1 (integer)
+  seed_round2: null                   # REQUIRED by review-select --round 2 (integer)
+  round1_max_not_above: 40            # cap of the stratified sample of stable 'not above control' images
+  round1_n_references: 30             # blinded reference images in round 1
+  round2_n_references: 20             # further blinded reference images in round 2
+  round2_n_repeats_per_score: 5       # blind repeats of round-1 images scored S and scored A (each)
+  round2_repeat_random_state: 1       # random_state of the repeat draw
+
+flim:
+  rng_seed: null                      # REQUIRED by flim-flags all, baseline, shift, reference, sensitivity (integer)
+  rep_rate_mhz: 80.0                  # laser repetition rate
+  tcspc_bin_ns: 0.09696969697         # TCSPC bin width of the stored decays
+  delta_seed_ns: {920: 7.96, 1100: 7.85}   # start value of the delay fixed-line pulse -> tunable-line pulse, by tunable wavelength
+  delta_half_range_ns: 0.25           # allowed deviation of the delay from its start value
+  tau_max_ns: null                    # upper lifetime bound of the pulse-resolved fit; null = half the pulse period
+  minor_pulse_fraction: 0.10          # pulses below this photon share are compared only with the identical excitation configuration
+  min_photons: 10000                  # fewer photons: lifetime not assessable
+  chi2_ok: [0.8, 1.5]                 # reduced chi-square range of an acceptable fit
+  alpha: 0.05                         # level of the prediction region ('beyond baseline dispersion')
+  min_n_baseline: 3                   # baseline groups with fewer usable reference acquisitions are not used
+  n_workers: 8                        # worker processes of the pulse-resolved fits (serial fall-back if refused)
+  # treatment (column treatment of table 04) -> which rows of the published-lifetime table it is compared with:
+  #   "<treatment 1>": {mode: direct, exact: "<fluorophore row>", label: "<text carried into the flags>"}
+  #   "<treatment 2>": {mode: substitute, prefix: "<start of fluorophore rows>", label: "<text>"}
+  #   "<treatment 3>": {mode: none, context_prefix: "<start of rows shown as context only>", context_name: "<text>"}
+  # A treatment without a rule gets "not assessable: no published reference lifetime retrieved".
+  reference_rules: {}
+  class_substitute: "consistent with substitute reference range (parent dye in solution; low confidence)"
+  class_substitute_away: "lifetime shifted, not toward substitute reference range (parent dye in solution; low confidence)"
+  cross_date_note: ""                 # appended in brackets to the cross-date comparison text of flim_flags.csv
+
+averages:
+  seed: null                          # REQUIRED by avg-build and avg-summary (integer; group seed = [seed, CRC-32 of the group])
+  organism_names: {}                  # organism code -> name on the cover page, e.g. {orgA: "<species name>"}
+  family_names: {LASX: "Leica Stellaris 8, LAS X (multiphoton / confocal)", SpinSR_SD: "Evident SpinSR, spinning disk",
+                 SpinSR_SR: "Evident SpinSR, super-resolution mode", widefield_filterset: "widefield, filter sets", RGB: "colour camera (BX53)"}
+  family_short_names: {LASX: "Stellaris", SpinSR_SD: "SpinSR disk", SpinSR_SR: "SpinSR SR", widefield_filterset: "widefield"}
+  visual_score_note: "Visual scores are blinded scores on down-sampled renders (S = clear structured signal), not an expert annotation."
+  flim_page_note: ""                  # extra line under the lifetime page of every group document
+  footer_note: "unpublished data"     # printed in the footer of every page ("" = none)
+
+summary:
+  organism_short_names: {}            # organism code -> short label on the bar charts
+  visual_score_note: "Visual scores are blinded scores on down-sampled renders; they are not an expert annotation and should be confirmed on the flagged images."
+  lifetime_note: ""                   # paragraph under the table of published lifetimes
+  highlight_treatments: []            # treatments whose intensity-only flags get a paragraph of their own
+  open_items:                         # printed on the open-items page after the computed 'not evaluable' item
+    - "Lifetime references: a measurement of each fluorophore expressed alone (or the purified protein) on the same instrument would replace missing published values."
+    - "Visual scores: the images with evidence, and a sample of those without, should be confirmed by a second observer; the review sheets are stored with the analysis."
+    - "Replication: plant and field identifiers are needed for a per-plant analysis; statements are per image."
+    - "Intensity rule: the pre-specified rule requires the expected channel to exceed the references relative to every other channel; bright expression that also raises a neighbouring channel fails this criterion. The rule is kept as the primary column and the two absolute criteria are reported beside it."

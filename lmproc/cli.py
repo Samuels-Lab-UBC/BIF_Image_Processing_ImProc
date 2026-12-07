@@ -1,0 +1,613 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.cli - run the pipeline.
+
+    conda activate lmproc                                   # environment-lmproc.yml
+    cd <ImProc clone>                                       # run from the repository root
+    python -m lmproc --config <pipeline.yaml>                       # all steps
+    python -m lmproc --config <pipeline.yaml> --steps catalog       # review sessions.csv first
+    python -m lmproc --config <pipeline.yaml> --steps convert,render,report
+    python -m lmproc ... --match "<regex>"      # only sources whose path matches (regex)
+    python -m lmproc ... --match-base "<regex>$"   # only series whose output base name matches (regex)
+    python -m lmproc ... --limit 3              # first N series (smoke test)
+    python -m lmproc ... --force                # redo series already verified
+    python -m lmproc ... --steps analyse        # per-micrograph analysis figures (lmproc/analysis.py,
+                                                # spectral.py, flim.py; config/lmproc/blocks/analysis.yaml)
+                                                # + one combined PDF per micrograph (lmproc/combine.py)
+    python -m lmproc ... --steps analyse --combine   # only (re)build <base>__analysis_ALL.pdf
+
+Re-running is safe and resumes: a series whose verified OME-TIFF exists (same
+size as recorded in its conversion.json) is skipped unless --force; 'analyse'
+skips a series whose <base>__analysis.json records status ok for the same
+OME-TIFF (bytes + plane SHA-256 digest) unless --force.
+Everything printed is also appended to <work_dir>/run.log.
+
+Configuration: copy config/lmproc/pipeline.example.yaml to a folder OUTSIDE this
+repository and fill in every '<placeholder>'. The command line refuses a
+configuration that still holds a placeholder, and refuses a work_dir, output_root,
+config_dir or analysis.output_root inside the repository (no data or result may be
+committed). A relative config_dir is relative to the folder of the configuration file.
+A key that the template (and the analysis/FLIM blocks) does not know, or an unknown --steps name, is refused
+too: a misspelling would otherwise leave the default in force without notice.
+Exit code: 0 = every requested step ran and no item failed; 1 = at least one item failed (a series in convert,
+render, analyse or combine; an unreadable vendor file or source folder in catalog; a failed series counted by
+report), nothing was selected or there is no series to convert, or the run stopped with an exception (counts per
+step in run.log and the step tables); 2 = wrong command line (including an invalid --match / --match-base regular
+expression or a negative --limit) or configuration, or the run could not start (work_dir not writable, JVM not
+started); nothing was run. --limit 0, like no --limit, means no limit.
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import pandas as pd
+import yaml
+
+from . import __version__
+from improc import provenance as _prov   # disclosed provenance record manifest (docs/PROVENANCE.md)
+
+
+def collect_versions(repo_dir: str) -> dict:
+    from .bf import bf_version
+    v = {"lmproc": __version__, "python": sys.version.split()[0], **bf_version()}
+    for mod, name in (("numpy", "numpy"), ("tifffile", "tifffile"), ("imagecodecs", "imagecodecs"),
+                      ("PIL", "pillow"), ("liffile", "liffile"), ("jpype", "jpype"), ("pandas", "pandas"),
+                      ("zarr", "zarr")):
+        try:
+            m = __import__(mod)
+            v[name] = getattr(m, "__version__", "?")
+        except ImportError:
+            v[name] = None
+    try:
+        from jpype import java
+        v["java"] = str(java.lang.System.getProperty("java.version"))
+    except Exception:
+        pass
+    try:
+        v["git_commit"] = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"],
+                                         capture_output=True, text=True, timeout=20).stdout.strip() or None
+        dirty = subprocess.run(["git", "-C", repo_dir, "status", "--porcelain", "--", "lmproc",
+                                os.path.join("config", "lmproc")],
+                               capture_output=True, text=True, timeout=20).stdout.strip()
+        if dirty and v["git_commit"]:
+            v["git_commit"] += "-dirty"
+    except Exception:
+        v["git_commit"] = None
+    # Content hash of the code, computed exactly as git computes a tree id
+    # (text normalised to LF, as .gitattributes stores it). It equals
+    # `git rev-parse <commit>:lmproc` for the commit holding this code, so a run
+    # is tied to its code without needing a git checkout.
+    v["git_tree_lmproc"] = git_tree_sha(os.path.join(repo_dir, "lmproc"))
+    return v
+
+
+def git_tree_sha(path: str) -> str:
+    import hashlib
+    entries = []
+    for name in os.listdir(path):
+        p = os.path.join(path, name)
+        if name in ("__pycache__",) or name.endswith(".pyc"):
+            continue
+        if os.path.isdir(p):
+            entries.append((name + "/", b"40000 " + name.encode() + b"\0" + bytes.fromhex(git_tree_sha(p))))
+        else:
+            data = open(p, "rb").read().replace(b"\r\n", b"\n")
+            sha = hashlib.sha1(b"blob %d\0" % len(data) + data).digest()
+            entries.append((name, b"100644 " + name.encode() + b"\0" + sha))
+    body = b"".join(e for _, e in sorted(entries, key=lambda x: x[0].encode()))
+    return hashlib.sha1(b"tree %d\0" % len(body) + body).hexdigest()
+
+
+def archive_previous_tables(wd: str) -> None:
+    """Rule: nothing is deleted or overwritten. Tables from an earlier run
+    (catalogue, reports, manifests) are COPIED to _superseded/<UTC time>/ before
+    this run rewrites them, so every earlier version is kept. run.log and source_hashes.csv are append-only."""
+    keep = {"run.log", "source_hashes.csv"}
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dst = os.path.join(wd, "_superseded", stamp)
+    for sub in ("", "reports"):
+        d = os.path.join(wd, sub)
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            if os.path.isfile(p) and name not in keep and name.endswith((".csv", ".json", ".yaml", ".md")):
+                os.makedirs(os.path.join(dst, sub), exist_ok=True)
+                shutil.copy2(p, os.path.join(dst, sub, name))   # copy: later steps still read it
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="lmproc", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True,
+                    help="run configuration (a filled-in copy of config/lmproc/pipeline.example.yaml, "
+                         "kept outside this repository)")
+    ap.add_argument("--steps", default="catalog,convert,render,analyse,report")
+    ap.add_argument("--match", default=None, help="regex on source path")
+    ap.add_argument("--match-base", default=None,
+                    help="regex on the series output base name (catalogue column out_base); "
+                         "selects single series inside a multi-series file such as a .lif")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--combine", action="store_true",
+                    help="with --steps analyse: only (re)build the combined per-micrograph PDFs "
+                         "<base>__analysis_ALL.pdf (no re-analysis); they are also built after every analyse run")
+    a = ap.parse_args(argv)
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:                                          # wrong command line or configuration: exit code 2, nothing started
+        steps = parse_steps(a.steps)
+        check_selection(a)
+        cfg = load_config(a.config, repo)
+    except (ConfigError, OSError) as e:
+        print(f"lmproc: {e}", file=sys.stderr)
+        return 2
+    wd = cfg["work_dir"]
+    # provenance: one improc_manifest.json per output root, listing the files this run created or changed
+    prov_roots = [wd, cfg.get("output_root"), (cfg.get("analysis") or {}).get("output_root")]
+    _prov.start_run(a.config)
+    prov_before = _prov.snapshot_roots(prov_roots)
+    try:                                          # both folders exist before any step starts: `catalog` writes
+        os.makedirs(wd, exist_ok=True)            # sessions.csv into config_dir only after all files are probed
+        os.makedirs(cfg["config_dir"], exist_ok=True)
+    except OSError as e:
+        print(f"lmproc: cannot create work_dir or config_dir: {e}", file=sys.stderr)
+        return 2
+    try:
+        logf = open(os.path.join(wd, "run.log"), "a", encoding="utf8")
+    except OSError as e:
+        print(f"lmproc: cannot write run.log into work_dir: {e}", file=sys.stderr)
+        return 2
+
+    def log(*x):
+        msg = f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] " + " ".join(str(i) for i in x)
+        print(msg, flush=True)
+        logf.write(msg + "\n")
+        logf.flush()
+
+    try:                                          # could not start (nothing was run): exit code 2, one line
+        archive_previous_tables(wd)
+        from .bf import start_jvm
+        start_jvm(cfg.get("jvm_heap", "1g"))
+        versions = collect_versions(repo)
+        with open(os.path.join(wd, "run_config.used.yaml"), "w", encoding="utf8") as fh:
+            yaml.safe_dump({"config": cfg, "versions": versions, "argv": sys.argv}, fh, sort_keys=False)
+    except Exception as e:
+        msg = f"lmproc: could not start, nothing was run: {type(e).__name__}: {e}".replace("\n", " ")[:500]
+        print(msg, file=sys.stderr)
+        logf.write(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+        logf.close()
+        return 2
+    log("lmproc", versions.get("lmproc"), "git", versions.get("git_commit"), "Bio-Formats", versions.get("bioformats"))
+    try:
+        failed = run_steps(a, cfg, wd, steps, versions, log) or {}
+    except Exception:
+        import traceback
+        log("FATAL: run stopped by an exception; traceback follows\n" + traceback.format_exc())
+        logf.close()
+        _prov.write_run_manifests(prov_roots, prov_before, "lmproc", ",".join(steps))
+        raise
+    n_failed = sum(failed.values())
+    if n_failed:
+        log(f"exit code 1: failed or not verified: {', '.join(f'{k} {v}' for k, v in failed.items() if v)}; "
+            "see run.log and the step tables in <work_dir>/reports")
+    logf.close()
+    for m in _prov.write_run_manifests(prov_roots, prov_before, "lmproc", ",".join(steps)):
+        print(f"provenance manifest: {m}", flush=True)
+    return 1 if n_failed else 0
+
+
+class ConfigError(ValueError):
+    """The run configuration holds a template placeholder or an unknown key, or points into the repository."""
+
+
+STEPS = ("catalog", "convert", "render", "analyse", "report")     # 'analyze' is accepted as 'analyse'
+
+
+def parse_steps(text: str) -> list:
+    """--steps value -> list of step names; raises ConfigError naming every unknown step."""
+    steps = [s.strip() for s in str(text).split(",") if s.strip()]
+    steps = ["analyse" if s == "analyze" else s for s in steps]
+    bad = [s for s in steps if s not in STEPS]
+    if bad or not steps:
+        raise ConfigError(f"unknown step(s) {bad or [text]}; valid steps: {', '.join(STEPS)}")
+    return steps
+
+
+def check_selection(a) -> None:
+    """Refuse an invalid --match / --match-base regular expression and a negative --limit (ConfigError, exit
+    code 2) before anything starts. --limit 0 keeps its meaning 'no limit', as an absent --limit."""
+    for opt, rx in (("--match", getattr(a, "match", None)), ("--match-base", getattr(a, "match_base", None))):
+        if rx:
+            try:
+                re.compile(rx, re.I)
+            except re.error as e:
+                raise ConfigError(f"{opt} {rx!r} is not a valid regular expression: {e}") from None
+    if getattr(a, "limit", None) is not None and a.limit < 0:
+        raise ConfigError(f"--limit {a.limit}: must be 0 (no limit) or a positive number of series")
+
+
+# A template placeholder is a value that BEGINS with '<name>' ('<data-root>', '<output-root>/_pipeline').
+# Regular-expression values of the template never begin with '<'.
+_PLACEHOLDER = re.compile(r"^<[^<>]+>")
+
+
+def placeholders(obj, where: str = "") -> list:
+    """Dotted keys of every text value that is still a '<placeholder>' of the template."""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out += placeholders(v, f"{where}.{k}" if where else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out += placeholders(v, f"{where}[{i}]")
+    elif isinstance(obj, str) and _PLACEHOLDER.match(obj.strip()):
+        out.append(where)
+    return out
+
+
+def _inside(path: str, repo: str) -> bool:
+    p, r = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(repo))
+    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+
+
+def check_config(cfg: dict, repo: str, where: str = "configuration") -> dict:
+    """Refuse unfilled placeholders, unknown (misspelt) keys and output folders inside the repository.
+    Returns cfg unchanged; raises ConfigError with every problem listed."""
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"{where}: not a YAML mapping")
+    problems = [f"'{k}' still holds a template placeholder" for k in placeholders(cfg)]
+    problems += [f"'{k}' is not a known configuration key (misspelt? valid keys: {TEMPLATE} and the analysis/FLIM blocks)"
+                 for k in unknown_keys(cfg, allowed_keys(repo))]
+    for key in ("work_dir", "output_root", "config_dir"):
+        if not isinstance(cfg.get(key), str) or not cfg[key].strip():
+            problems.append(f"'{key}' is missing")
+    outs = [("work_dir", cfg.get("work_dir")), ("output_root", cfg.get("output_root")),
+            ("config_dir", cfg.get("config_dir")),
+            ("analysis.output_root", (cfg.get("analysis") or {}).get("output_root"))]
+    for key, val in outs:
+        if isinstance(val, str) and val.strip() and not _PLACEHOLDER.match(val.strip()) and _inside(val, repo):
+            problems.append(f"'{key}' ({val}) is inside the code repository; choose a folder outside it")
+    if problems:
+        raise ConfigError(f"{where}: " + "; ".join(problems))
+    return cfg
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Unknown configuration keys (a misspelt key must not pass silently: it would leave the default in force)
+# ---------------------------------------------------------------------------------------------------------------
+# Children of these keys are data (paths, commit ids, organism codes), not settings; they are not checked.
+FREE_MAPPINGS = {"exclude_reasons", "code_commits", "naming.organisms", "naming.organism_names"}
+TEMPLATE = os.path.join("config", "lmproc", "pipeline.example.yaml")
+
+
+def allowed_keys(repo: str) -> dict:
+    """Tree of the keys a run configuration may hold: every key of the template
+    (config/lmproc/pipeline.example.yaml), the analysis block keys of lmproc.analysis.DEFAULTS (under 'analysis'),
+    and the FLIM keys of lmproc.flim.DEFAULTS (under 'analysis.flim' and, for a standalone FLIM run, 'flim')."""
+    import copy
+    from . import analysis as an
+    from . import flim as fl
+    try:
+        with open(os.path.join(repo, TEMPLATE), encoding="utf8") as fh:
+            tree = yaml.safe_load(fh) or {}
+    except FileNotFoundError:
+        # The template is the list of keys a run configuration may hold, so a run cannot be checked
+        # without it. It is part of the repository, not of the installed package, so this is what a
+        # plain `pip install` hits. Say so, rather than reporting a missing file in site-packages.
+        raise ConfigError(
+            f"the configuration template {TEMPLATE} was not found under {repo}.\n"
+            "Running a pipeline needs the repository, which carries the configuration templates:\n"
+            f"    git clone --branch v{__version__} --depth 1 https://github.com/reillyperovich/ImProc.git\n"
+            "    cd ImProc\n"
+            "    python -m lmproc --config <your pipeline.yaml> --steps <names>\n"
+            "An installed package alone provides the library and --help. See docs/INSTALL.md."
+        ) from None
+    tree = copy.deepcopy(tree)
+    ana = copy.deepcopy(an.DEFAULTS)
+    ana["flim"] = copy.deepcopy(fl.DEFAULTS)
+    if isinstance(tree.get("analysis"), dict):
+        ana.update({k: v for k, v in tree["analysis"].items() if k not in ana})
+    tree["analysis"] = ana
+    tree["flim"] = copy.deepcopy(fl.DEFAULTS)
+    return tree
+
+
+def unknown_keys(cfg: dict, allowed: dict, where: str = "") -> list:
+    """Dotted names of keys in cfg that the allowed tree does not have (recursing into mappings only)."""
+    out = []
+    if not isinstance(cfg, dict) or not isinstance(allowed, dict):
+        return out
+    for k, v in cfg.items():
+        name = f"{where}.{k}" if where else str(k)
+        if where in FREE_MAPPINGS:
+            continue
+        if k not in allowed:
+            out.append(name)
+        elif isinstance(v, dict) and isinstance(allowed[k], dict) and name not in FREE_MAPPINGS:
+            out += unknown_keys(v, allowed[k], name)
+    return out
+
+
+def load_config(path: str, repo: str) -> dict:
+    """Read the run configuration, resolve a relative config_dir against the folder of
+    the configuration file, and check it (check_config). A file that is not valid YAML is a ConfigError."""
+    with open(path, encoding="utf8") as fh:
+        try:
+            cfg = yaml.safe_load(fh)
+        except yaml.YAMLError as e:
+            raise ConfigError(f"{path}: not valid YAML: {' '.join(str(e).split())}") from None
+    if isinstance(cfg, dict) and isinstance(cfg.get("config_dir"), str) and cfg["config_dir"].strip() \
+            and not _PLACEHOLDER.match(cfg["config_dir"].strip()) and not os.path.isabs(cfg["config_dir"]):
+        cfg["config_dir"] = os.path.join(os.path.dirname(os.path.abspath(path)), cfg["config_dir"])
+    return check_config(cfg, repo, where=path)
+
+
+def select_todo(todo: pd.DataFrame, match: str | None, match_base: str | None) -> pd.DataFrame:
+    """--match (regex on source path) and --match-base (regex on out_base),
+    both case-insensitive; both must hold when both are given."""
+    if match:
+        todo = todo[todo.path.str.contains(match, flags=re.I, regex=True)]
+    if match_base:
+        todo = todo[todo.out_base.astype(str).str.contains(match_base, flags=re.I, regex=True)]
+    return todo
+
+
+def run_steps(a, cfg, wd, steps, versions, log):
+    """The steps (split out of main() so a crash is logged to run.log).
+    Returns {step: number of items that failed in it}: catalog (unreadable vendor files + unreadable source
+    folders), convert, render, analyse, combine (series), report (failed series in the report's summary), and
+    nothing_selected = 1 when a series step was requested but no series is selected or none is to convert."""
+    failed = {}
+
+    if "catalog" in steps:
+        from .catalog import build_catalog
+        res = build_catalog(cfg, log=log)
+        s = res["series"]
+        log(f"catalog: {len(res['files'])} files; {int((s.action == 'convert').sum())} series to convert;",
+            res["files"].file_class.value_counts().to_dict())
+        log("catalog series classes:", s.series_class.value_counts().to_dict() if len(s) else {},
+            "actions:", s.action.value_counts().to_dict() if len(s) else {})
+        n_unr, n_den = int(res.get("n_unreadable", 0)), len(res.get("denied") or [])
+        if n_unr or n_den:
+            log(f"catalog FAILED: {n_unr} vendor file(s) could not be read (catalog_files.csv, file_class "
+                f"unreadable) and {n_den} source folder(s) could not be read (access_denied.csv)")
+        failed["catalog"] = n_unr + n_den
+        unconfirmed = pd.read_csv(os.path.join(cfg["config_dir"], "sessions.csv"), dtype=str).fillna("")
+        n_unc = int((unconfirmed.organism_confirmed == "").sum())
+        if n_unc:
+            log(f"TODO: {n_unc} session rows lack organism_confirmed in {cfg['config_dir']}/sessions.csv "
+                "(proposals used; marked TODO in reports)")
+
+    try:
+        series = pd.read_csv(os.path.join(wd, "catalog_series.csv"))
+    except pd.errors.EmptyDataError:              # a catalogue without any image series
+        series = pd.DataFrame(columns=["action", "path", "out_base"])
+    todo = series[series.action == "convert"]
+    n_convertible = len(todo)
+    todo = select_todo(todo, a.match, getattr(a, "match_base", None))
+    if a.limit:                                   # --limit 0 (or none) = no limit
+        todo = todo.head(a.limit)
+    series_steps = [x for x in steps if x in ("convert", "render", "analyse")]
+    if series_steps and todo.empty:
+        # 'nothing to do' is not a success: nothing was verified
+        log("NOT VERIFIED: " + ("the catalogue has no series to convert" if not n_convertible else
+                                f"--match/--match-base/--limit selected none of the {n_convertible} series to "
+                                "convert") + f"; step(s) {', '.join(series_steps)} not run")
+        failed["nothing_selected"] = 1
+        steps = [x for x in steps if x not in series_steps]
+    else:
+        # cellSens projections after their parents + parent info for the
+        # channel-name rule (lmproc/csmip.py)
+        from .csmip import attach_parents
+        todo = attach_parents(todo, series)
+
+    if "convert" in steps:
+        from .bf import Source
+        from .convert import already_done, convert_series, file_sha256
+        hpath = os.path.join(wd, "source_hashes.csv")
+        hashes = pd.read_csv(hpath) if os.path.exists(hpath) else pd.DataFrame(
+            columns=["path", "bytes", "mtime", "sha256"])
+        hcache = {(r.path, int(r.bytes), float(r.mtime)): r.sha256 for r in hashes.itertuples()}
+        n_ok = n_fail = n_skip = 0
+        t0 = time.time()
+        for path, g in todo.groupby("path", sort=False):
+            rows = [r for r in g.to_dict("records") if a.force or not already_done(r)]
+            n_skip += len(g) - len(rows)
+            if not rows:
+                continue
+            try:
+                with Source(path) as src:
+                    used = src.used_files()
+                    sh = {}
+                    for f in used:
+                        st = os.stat(f)
+                        k = (f, st.st_size, st.st_mtime)
+                        if k not in hcache:
+                            hcache[k] = file_sha256(f)
+                            pd.DataFrame([dict(path=f, bytes=st.st_size, mtime=st.st_mtime, sha256=hcache[k])]).to_csv(
+                                hpath, mode="a", header=not os.path.exists(hpath), index=False)
+                        sh[f] = hcache[k]
+                    for r in rows:
+                        try:
+                            rep = convert_series(src, r, cfg, sh, versions)
+                            ok = rep["status"] == "ok"
+                            n_ok += ok
+                            n_fail += not ok
+                            log(f"{'OK  ' if ok else 'FAIL'} {r['out_folder']}/{r['out_base']}  "
+                                f"{rep['uncompressed_bytes'] / 1e6:.0f}->{rep['output_bytes'] / 1e6:.0f} MB  "
+                                f"{rep['seconds']['total']:.0f}s")
+                        except Exception as e:
+                            n_fail += 1
+                            log(f"ERROR {r['out_base']}: {e!r}"[:500])
+            except Exception as e:
+                n_fail += len(rows)
+                log(f"ERROR opening {path}: {e!r}"[:500])
+        log(f"convert: ok {n_ok}, failed {n_fail}, already done {n_skip}, {time.time() - t0:.0f}s")
+        failed["convert"] = n_fail
+
+    if "render" in steps:
+        from .render import NOT_VERIFIED_VARIANT, render_series
+        allp, alls, bars, nobars = [], [], [], []
+        n_rfail = n_rskip = n_rmiss = 0
+        for r in todo.to_dict("records"):
+            try:
+                # render_series makes no PNG for a conversion that failed verification (one row, variant "all")
+                p, s_ = render_series(r, cfg, versions, bars=bars, bars_missing=nobars)
+                allp += p
+                alls += s_
+                n_rskip += sum(1 for x in s_ if x.get("variant") == NOT_VERIFIED_VARIANT)
+            except FileNotFoundError as e:
+                from .render import conversion_status
+                cst = conversion_status(r)
+                if cst is None:                   # no conversion record: the series was not converted
+                    log(f"render: no projection for {r['out_base']} (not converted)")
+                else:                             # recorded as converted, yet a file is missing: a failure
+                    log(f"render ERROR {r['out_base']}: conversion recorded as {cst} but {e!r}"[:400])
+                    alls.append(dict(base=r["out_base"], variant="all",
+                                     reason=f"render failed: conversion recorded as {cst} but {e!r}"[:400]))
+                    n_rfail += 1
+                    n_rmiss += 1
+            except Exception as e:
+                log(f"render ERROR {r['out_base']}: {e!r}"[:400])
+                n_rfail += 1
+        done = set(todo.out_base)
+        for name, rows_ in (("display_ranges.csv", allp), ("png_skipped.csv", alls),
+                            ("scale_bars.csv", bars), ("scale_bar_missing.csv", nobars)):
+            fp = os.path.join(wd, name)
+            new = pd.DataFrame(rows_)
+            if os.path.exists(fp) and os.path.getsize(fp) > 2:      # keep rows of images not re-rendered
+                old = pd.read_csv(fp)
+                if "base" in old:
+                    old = old[~old.base.isin(done)]
+                new = pd.concat([old, new], ignore_index=True)
+            new.to_csv(fp, index=False)
+        log(f"render: {len({x['png'] for x in allp})} PNGs; {len(alls) - n_rskip - n_rmiss} variants not applicable; "
+            f"scale bar on {len(bars)} PNGs, none on {len(nobars)} (scale_bar_missing.csv)")
+        if n_rskip:
+            log(f"render: {n_rskip} series NOT rendered because their conversion is not verified (png_skipped.csv)")
+        if n_rfail:
+            log(f"render: {n_rfail} series FAILED (run.log; a missing file is also listed in png_skipped.csv)")
+        failed["render"] = n_rfail
+
+    if "analyse" in steps or "analyze" in steps:
+        if not getattr(a, "combine", False):
+            failed["analyse"] = run_analyse(a, cfg, wd, series, todo, versions, log)
+        # combined per-micrograph PDF (lmproc/combine.py): always after analyse;
+        # `--steps analyse --combine` runs only this pass (no re-analysis)
+        from . import analysis as an
+        from .combine import COMBINE_OK, run_combine
+        from .naming import vocabulary
+        rows_ = run_combine(todo, wd, an.settings(cfg, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                            versions, force=a.force, log=log, tree_commits=cfg.get("code_commits") or {},
+                            organism_names=vocabulary(cfg)["names"])
+        ok_ = COMBINE_OK if not getattr(a, "combine", False) else tuple(x for x in COMBINE_OK if x != "not-verified")
+        failed["combine"] = sum(1 for q in (rows_ or []) if q.get("status") not in ok_)
+
+    if "report" in steps:
+        from .report import build_reports
+        s = build_reports(cfg, versions, log=log)
+        log("summary:", json.dumps({k: s[k] for k in ("series_converted_ok", "series_failed", "series_not_run",
+                                                      "ome_tiff_GB", "png_files")}))
+        failed["report"] = int(s.get("series_failed") or 0)    # the report itself counts failed series
+    return failed
+
+
+def run_analyse(a, cfg, wd, series, todo, versions, log):
+    """STEP 'analyse' (after convert): intensity, spectral and FLIM analysis
+    figures per converted series (lmproc/analysis.py). Resumable; respects
+    --match/--limit/--force. Writes <work_dir>/reports/analysis_index.csv,
+    analysis_skipped.csv and spectral_missing.csv (rows of series not
+    re-analysed in this run are kept). Returns the number of series that failed: an exception, or a status
+    other than 'ok' from analyse_series (a spectral or FLIM track that raised)."""
+    from . import analysis as an
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    acfg = an.settings(cfg, repo)
+    rep = os.path.join(wd, "reports")
+    os.makedirs(rep, exist_ok=True)
+    idx, skipped, missing = [], [], []
+    done = set()
+    n_ok = n_skip = n_fail = 0
+    t0 = time.time()
+    for r in todo.to_dict("records"):
+        base = r["out_base"]
+        rp = os.path.join(an.meta_dir_of(r), base + ".conversion.json")
+        if not os.path.exists(rp):
+            skipped.append(dict(series=base, kind="all", channel="", reason="not converted (no conversion.json)"))
+            done.add(base)
+            continue
+        try:
+            with open(rp, encoding="utf8") as fh:
+                cst = json.load(fh).get("status")
+            if cst != "ok":       # checked BEFORE the file test: a failed conversion is renamed *.FAILED.ome.tif
+                skipped.append(dict(series=base, kind="all", channel="",
+                                    reason=f"conversion not verified (status {cst})"))
+                done.add(base)
+                continue
+            if not (isinstance(r.get("out_tif"), str) and os.path.exists(r["out_tif"])):
+                skipped.append(dict(series=base, kind="all", channel="",
+                                    reason="conversion recorded as ok but the OME-TIFF is missing"))
+                done.add(base)
+                continue
+        except ValueError:
+            skipped.append(dict(series=base, kind="all", channel="", reason="conversion.json unreadable"))
+            done.add(base)
+            continue
+        if not a.force and an.already_analysed(r, acfg):
+            n_skip += 1
+            continue
+        occ = 0
+        if str(r["path"]).lower().endswith(".lif"):          # k-th LAS X image of that path
+            same = series[(series.path == r["path"]) & (series.name.astype(str) == str(r["name"]))]
+            occ = int((same.series < r["series"]).sum())
+        try:
+            res = an.analyse_series(r, cfg, versions, acfg, lif_occurrence=occ, log=log)
+            idx += res["index"]
+            skipped += res["skipped"]
+            missing += res["spectral_missing"]
+            done.add(base)
+            if res.get("status", "ok") == "ok":
+                n_ok += 1
+                log(f"analyse OK {r['out_folder']}/{base}: {len(res['index'])} outputs, {len(res['skipped'])} skipped")
+            else:                                 # a track raised: counted as failed, retried on the next run
+                n_fail += 1
+                errs = res.get("errors") or []
+                log(f"analyse FAILED {r['out_folder']}/{base}: status {res.get('status')}, {len(errs)} track "
+                    f"error(s): {'; '.join(errs)}"[:1000])
+        except Exception as e:
+            import traceback
+            n_fail += 1
+            skipped.append(dict(series=base, kind="all", channel="", reason=f"ERROR {e!r}"[:400]))
+            done.add(base)
+            log(f"analyse ERROR {base}: {e!r}\n" + traceback.format_exc()[-1500:])
+    for name, rows_, cols in (("analysis_index.csv", idx, ["series", "file", "kind", "channel", "scale_bar_um", "notes"]),
+                              ("analysis_skipped.csv", skipped, ["series", "kind", "channel", "reason"]),
+                              ("spectral_missing.csv", missing, ["series", "source", "channel", "field", "reason"])):
+        fp = os.path.join(rep, name)
+        new = pd.DataFrame(rows_, columns=None if rows_ else cols)
+        if os.path.exists(fp) and os.path.getsize(fp) > 2:
+            try:
+                old = pd.read_csv(fp)
+                if "series" in old:
+                    old = old[~old.series.isin(done)]
+                new = pd.concat([old, new], ignore_index=True)
+            except pd.errors.EmptyDataError:
+                pass
+        new.to_csv(fp, index=False)
+    log(f"analyse: ok {n_ok}, failed {n_fail}, already analysed {n_skip}; {len(idx)} outputs indexed, "
+        f"{len(skipped)} skipped items, {len(missing)} missing spectral fields; {time.time() - t0:.0f}s")
+    return n_fail
+
+
+if __name__ == "__main__":
+    sys.exit(main())

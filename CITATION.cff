@@ -1,0 +1,35 @@
+# Citation metadata for ImProc (Citation File Format 1.2.0, https://citation-file-format.github.io).
+# GitHub reads this file for "Cite this repository". Validated against the CFF 1.2.0 schema.
+cff-version: 1.2.0
+message: >-
+  If you use this software, please cite it as below. A manuscript describing ImProc is in
+  preparation; once it is published, please cite it as well. If ImProc is the only
+  quantitative analysis of your microscopy research, consider inviting Reilly Perovich as a
+  co-author on your paper or other output, in addition to citing ImProc. These requests are
+  not conditions of the Apache License, Version 2.0.
+title: "ImProc: checked, repeatable processing of light- and electron-microscopy image data"
+type: software
+authors:
+  - family-names: Perovich
+    given-names: Reilly J.
+    orcid: "https://orcid.org/0009-0002-2767-9060"
+repository-code: "https://github.com/reillyperovich/ImProc"
+license: Apache-2.0
+version: "1.0.0"
+date-released: 2026-12-07
+# A Zenodo DOI is minted only after the GitHub release is published. Then uncomment the
+# next line, put in the version DOI, and commit the change.
+# doi: 10.5281/zenodo.<record-id>
+abstract: >-
+  ImProc converts light- and electron-microscopy files from vendor formats to verified,
+  lossless open outputs and records every step. It has three arms: lmproc (light microscopy,
+  with the quality-control package lmproc.qc), emproc.vem (volume electron microscopy and
+  Dragonfly segmentation sessions) and emproc.sem (2D scanning electron micrographs).
+keywords:
+  - microscopy
+  - image processing
+  - OME-TIFF
+  - fluorescence lifetime imaging
+  - volume electron microscopy
+  - scanning electron microscopy
+  - reproducibility

@@ -1,0 +1,225 @@
+# lmproc -- run configuration TEMPLATE (ImProc, light-microscopy arm).
+#
+# Copy this file to a folder OUTSIDE the repository, fill in every '<placeholder>' and run
+#     python -m lmproc --config <your copy> [--steps catalog,convert,render,analyse,report]
+# from the repository root. The command line refuses a file that still holds a placeholder, and
+# refuses work_dir, output_root, config_dir or analysis.output_root inside the repository.
+# Every parameter that changes an output lives here or in config/lmproc/blocks/*.yaml; a copy of
+# the configuration used is written next to the outputs (<work_dir>/run_config.used.yaml).
+# Values shown are the defaults of the code unless marked EXAMPLE or placeholder.
+# Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+
+# --- where the data are --------------------------------------------------------------------------
+# Source folders, in priority order (used only to break ties between identical copies).
+# Opened READ-ONLY; nothing is ever written to them.
+sources:
+  - '<data-root>'
+
+# Never scanned. Matching is on WHOLE path components (lmproc/dedupe.py): '<x>/_temp' prunes
+# '<x>/_temp/a' but not '<x>/_temp2'. output_root is always excluded as well.
+exclude_paths: []
+# Folder names pruned wherever they occur (whole component, case-insensitive), e.g. ['_temp'].
+exclude_dir_names: []
+# 'components' (default) | 'prefix' (earlier raw string-prefix rule, only to reproduce an old run).
+exclude_match: 'components'
+# Single FILES never catalogued (whole-path match; listed in excluded_paths.csv).
+exclude_files: []
+# Free-text reason per excluded path or folder name, written to excluded_paths.csv.
+#   {'<path or folder name>': '<reason>'}
+exclude_reasons: {}
+# Regular expressions on the first path component(s) below a source root that are CONTAINERS of
+# session folders (e.g. backup copies holding many sessions) and are skipped when naming the session.
+# EXAMPLE: ['(?i)^backup_']
+session_containers: []
+
+# --- where results go (all outside the repository) ----------------------------------------------
+# Converted data:
+#   <output_root>/<YYYY_MM_DD_Org_description>/tif/<base>.ome.tif
+#   <output_root>/<YYYY_MM_DD_Org_description>/png/<base>__<variant>.png
+#   <output_root>/<YYYY_MM_DD_Org_description>/meta/<base>.conversion.json
+output_root: '<output-root>'
+# Catalogue, logs and reports (small text files).
+work_dir: '<output-root>/_pipeline'
+# Folder holding sessions.csv (the human-confirmed naming table). A relative path is relative to
+# the folder of THIS file.
+config_dir: '<folder for sessions.csv>'
+
+# Time zone of the site where the instruments run (IANA tz-database name, for example 'Etc/UTC').
+# Instruments store acquisition times in UTC; the acquisition date is taken in this zone.
+# Required: there is no default; the command line refuses the file while this placeholder is left.
+timezone: '<iana-time-zone>'
+
+# --- what is converted ---------------------------------------------------------------------------
+# File classes that are converted (see lmproc/catalog.py).
+include_classes: [raw, deconvolved, cs_projection]
+# Stem suffixes written by cellSens deconvolution ("5 Adv. MLE" etc.); longest first is safest.
+deconvolved_suffixes: ['_5ADVMLE', '_deconvo', '_deconv', '_decon', '_CI', '_ADVMLE']
+
+# Java heap for Bio-Formats.
+jvm_heap: '1g'
+
+tiff:
+  compression: 'zlib'   # lossless (Deflate). Never JPEG.
+  zlib_level: 6         # 1 (fast) .. 9 (small); lossless at every level
+  threads: 8            # parallel Deflate encoding of strips/tiles
+  tile: 512             # tiled when a plane is larger than tile_above px
+  tile_above: 2048
+  bigtiff_above_gb: 3.5 # BigTIFF when the uncompressed series exceeds this
+
+render:
+  # Linear display range per channel from percentiles of the 2-D image that is rendered
+  # (Z max-projection). Recorded per PNG in display_ranges.csv and in the PNG text chunks.
+  # PNGs are for viewing; analysis uses the OME-TIFF. FL 1/99.99: the camera offset / noise
+  # floor maps near black and sparse bright structures are not clipped.
+  fl_percentiles: [1.0, 99.99]
+  tl_percentiles: [0.5, 99.5]
+  # Time series: render the first time point and the maximum over time.
+  time_mode: 'first_and_max'
+  # Planes larger than this (longest side, px) are block-averaged for PNG only.
+  max_png_px: 8192
+  # Named merges. Each lists display colours; every FL channel of a listed colour is included.
+  # A merge is skipped (and the reason recorded) if any listed colour is absent.
+  merges:
+    merge_all:        {colours: ['*', 'TL']}      # every FL channel + TL
+    merge_noTL:       {colours: ['*']}            # every FL channel
+    green_red:        {colours: [green, red]}
+    green_magenta:    {colours: [green, magenta]}
+    green_magenta_red: {colours: [green, magenta, red]}
+    red_magenta:      {colours: [red, magenta]}
+  single_channels: true   # one PNG per FL channel (pseudocolour + greyscale) and TL (grey)
+  # Scale bar on EVERY PNG (lmproc/scalebar.py). Length = the 'nice' value m x 10^n um
+  # (m in allowed_mantissas) closest to target_fraction x image width, from the OME PhysicalSizeX
+  # x the PNG block-averaging factor. No calibrated pixel size -> NO bar, PNG listed in
+  # scale_bar_missing.csv (a calibration is never assumed).
+  scale_bar:
+    enabled: true
+    target_fraction: 0.15        # bar ~15 % of the image width
+    allowed_mantissas: [1, 2, 5] # 1, 2, 5 x 10^n um
+    max_fraction: 0.30           # never longer than 30 % of the width
+    min_px: 8                    # never shorter than 8 PNG pixels
+    thickness_fraction: 0.012    # bar height = 1.2 % of image height ...
+    min_thickness_px: 3          # ... but at least 3 px
+    margin_fraction: 0.03        # gap to the image edge = 3 % of width ...
+    min_margin_px: 4             # ... but at least 4 px
+    outline_fraction: 0.25       # dark outline = 25 % of bar thickness (>= 1 px)
+    bar_rgb: [255, 255, 255]     # white bar
+    outline_rgb: [20, 20, 20]    # thin dark outline: readable on dark FL and bright TL
+    position: 'bottom-right'     # or 'bottom-left'
+    label: true                  # text 'N µm' above the bar
+    label_height_fraction: 0.035 # font size = 3.5 % of image height ...
+    min_label_px: 10             # ... but at least 10 px
+    font_path: null              # null = DejaVu Sans (matplotlib) if present, else Pillow's font; must have 'µ'
+    anisotropy_tolerance: 0.001  # |X-Y|/X above this -> recorded as anisotropic (X used)
+    plausible_um_per_px: [0.001, 1000.0]  # outside -> treated as uncalibrated (listed)
+
+# --- naming of output folders (lmproc/naming.py) ------------------------------------------------
+# Organism vocabulary used to PROPOSE the organism code of each session; a person confirms the
+# proposals in <config_dir>/sessions.csv. Empty = every proposal is 'Xx' (no organism token).
+# EXAMPLE with invented names:
+#   organisms: {Ab: [ab, alphaplant, leaf], Cd: [cd, betaplant]}
+#   description_keep_tokens: [leaf]
+#   organism_names: {Ab: 'Ab (Alphaplant example)', Cd: 'Cd (Betaplant example)'}
+naming:
+  organisms: {}                # {code: [tokens]} tokens that identify the organism of a code
+  description_keep_tokens: []  # organism tokens that nevertheless stay in the description
+  organism_names: {}           # {code: display text} for the cover page of the combined PDF
+
+# --- sample annotation by DATED WINDOWS (lmproc/constructs.py) -----------------------------------
+# Labels each series (catalogue column `construct`) from its acquisition (local) date and its
+# source path. start inclusive, end EXCLUSIVE, null = open. Inside a window, rules are matched on
+# the source path (image name in a .lif -> file name -> sub-folders -> session folder; most
+# specific level wins). Annotates reports, channel tables, PNG text and the OME provenance comment;
+# it NEVER changes pixels or channel colours. Empty `windows` = no annotation.
+constructs:
+  undated_label: 'TODO: no acquisition date - construct not assigned'
+  outside_label: 'TODO: date outside every construct window'
+  # Labels starting with one of these prefixes are PRIMARY labels: two different primary labels at
+  # one level -> 'AMBIGUOUS: ...'; channel_table.csv column carries_fusion is filled for them.
+  primary_label_prefixes: []
+  windows: []
+  # EXAMPLE with invented names (start/end dates, regexes and labels are placeholders):
+  # primary_label_prefixes: ['GeneX']
+  # windows:
+  #   - name: 'vector_1'
+  #     start: null
+  #     end: '2030-01-01'
+  #     rules:
+  #       - {match: '(?i)genex[-_ ]?1(?!\d)', label: 'GeneX1-FP1 (vector 1)', fp_channel: 'green'}
+  #       - {match: '(?i)(ctrl|control)', label: 'control (no fusion)', fp_channel: ''}
+  #   - name: 'not_stated'
+  #     start: '2030-01-01'
+  #     end: '2030-02-01'
+  #     label: 'TODO: construct not stated for this period'
+  #     fp_channel: ''
+  #   - name: 'vector_2'
+  #     start: '2030-02-01'
+  #     end: null
+  #     rules:
+  #       - {match: '(?i)genex[-_ ]?1(?!\d)', label: 'GeneX1-FP2 (vector 2)', fp_channel: 'red'}
+  #     no_match_label: 'stain only (no construct token)'   # dated series matching no rule
+  #     no_match_fp_channel: ''
+
+# --- cellSens projections exported as their own .vsi --------------------------------------------
+# Converted losslessly, flagged __CSMIP, filed with the raw parent (__DECON as well when the
+# projected image is a deconvolution). Channel names are absent in these files -> UNKNOWN ->
+# grey single-channel PNGs only, unless inherited under the proof of lmproc/csmip.py.
+cs_projection:
+  enabled: true
+  suffix_regex: '(?i)_Maximum_Z$'
+  inherit_channel_names: true
+  inherit_min_equal_fraction: 0.999
+
+# --- LAS X analysis products inside .lif projects: LISTED, NOT CONVERTED -------------------------
+# Rule (lmproc/catalog.py): an image element nested below another image element (FLIM-analysis
+# children), or a top-level image whose name matches name_patterns. Listed in
+# derived_not_reprocessed.csv with the parent acquisition.
+lasx_derived:
+  enabled: true
+  child_of_image: true
+  name_patterns: ['(?i)\s+separated(\s+\d+)?$']   # 'X separated', 'X separated 2'
+  convert: false
+
+# Olympus FluoView .oif with its '<name>.oif.files' companion folder.
+olympus_oif:
+  enabled: true
+
+# Undated series (no acquisition timestamp): inherit the parent acquisition's date (LIF children)
+# or the single date of the container file; otherwise 'hold' = do not convert, list as NODATE in
+# folder_date_issues.csv.
+undated:
+  inherit_container_date: true
+  action: 'hold'
+
+# --- duplicate detection by CONTENT (lmproc/dedupe.py) -------------------------------------------
+# SHA-256 of every pixel-bearing file (.vsi + all .ets, or .lif); only containers whose size
+# collides are hashed. Canonical copy: `prefer` prefixes, then rank_patterns, then
+# deprioritize_name_patterns, then non-backup path, then shortest path.
+duplicates:
+  by_content: true
+  by_pixels: true              # same pixel files, different header (.ets / .oif planes)
+  lif_series: true             # LAS X images present in another .lif (memory-block SHA-256)
+  decoded_series: true         # series with identical decoded planes in another container
+  decode_threads: 8
+  lif_include_lifext: true     # .lifext belongs to the content of its .lif
+  backup_patterns: ['(?i)backup']
+  prefer: []                   # path prefixes that always win
+  # [{name: <text>, regex: <regex on the path with '/' separators>}]; first match = rank
+  # EXAMPLE: [{name: 'dated session folder', regex: '(?i)/\d{1,2}_\d{1,2}_20\d{2}[^/]*/'}]
+  rank_patterns: []
+  same_rel_path: 'flag'        # 'flag' (keep both, flag) | 'legacy' (earlier rule: most pixel bytes)
+  deprioritize_name_patterns: []   # EXAMPLE: ['(?i)^Process_\d+\.vsi$'] (cellSens processing outputs)
+  hash_seed_manifest: null     # optional CSV path,size,mtime_ns,sha256 that pre-fills the hash cache
+
+# Free text written to missing_pixel_data.csv (column owner_note) for every .vsi header without pixels.
+missing_pixel_note: ''
+
+# --- analysis (STEP 'analyse') -------------------------------------------------------------------
+# Block file with every analysis parameter; null = config/lmproc/blocks/analysis.yaml of the
+# repository. Keys given under `analysis:` below override the block file (deep merge); FLIM
+# parameters go under analysis.flim (template: config/lmproc/blocks/flim.yaml).
+analysis_config: null
+analysis:
+  output_root: null            # null = the session folders of output_root; a path must be outside the repository
+
+# Optional: {git tree id of the lmproc folder: commit id}, printed on combined-PDF cover pages.
+code_commits: {}

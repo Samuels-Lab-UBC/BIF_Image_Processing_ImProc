@@ -1,0 +1,1124 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.analysis - STEP 'analyse': per-micrograph intensity analysis figures,
+tables and sidecars, written next to the converted data.
+
+    python -m lmproc --config <run config> --steps analyse [--match RE] [--limit N] [--force]
+
+INPUT (per converted series; nothing else is read)
+    <session>/tif/<base>.ome.tif        the verified lossless OME-TIFF (pixels,
+                                        OME-XML: sizes, pixel sizes, plane map,
+                                        DeltaT, SignificantBits, channel names)
+    <session>/meta/<base>.conversion.json  status, source SHA-256, plane SHA-256
+    <session>/meta/<base>.proj.npz      the projection lmproc render used (for
+                                        identical display ranges; recomputed
+                                        from the OME-TIFF when absent)
+    catalogue row (catalog_series.csv)  source path + series, channel roles,
+                                        colours, dyes, detector mode
+    Vendor metadata (spectral.py): LIF XML (liffile, read-only),
+                                        <base>.original_metadata.json (cellSens)
+
+OUTPUT  <analysis root>/<session folder>/analysis/<base>__<kind>.{png,pdf,csv,json}
+    kind = chNN_intensity   MIP panel + raw-count histogram, one per channel
+           intensity_stats  one CSV row per channel x population (all voxels / MIP)
+           z_profile        mean and 99th percentile vs z (um), z-stacks only
+           t_profile        mean vs time (s) + bleaching ratio, time series only
+           rgb_histogram    colour-camera (BX53) images: R, G, B histograms only
+           spectral_windows / emission_profile   see lmproc/spectral.py
+           FLIM products    lmproc/flim.py (separate track), raw LifFlimImage only
+    <work_dir>/reports/analysis_index.csv    every figure: series, file, kind,
+                                             channel, scale_bar_um, notes
+    <work_dir>/reports/analysis_skipped.csv  every series/channel/kind not made + reason
+    <work_dir>/reports/spectral_missing.csv  every spectral field absent from metadata
+
+DEFINITIONS (all parameters in config/lmproc/blocks/analysis.yaml, copied into every sidecar)
+    populations   'all_voxels' = every pixel of every plane of the channel
+                  (all Z and T) at full resolution; 'mip' = the per-channel
+                  maximum-intensity projection over Z (and T for time series,
+                  analysis.intensity.projection) at full resolution.
+    percentiles   exact, numpy method 'inverted_cdf' (smallest value v with
+                  CDF(v) >= p), computed from exact integer histograms.
+    saturation    2**bits - 1, bits = OME Pixels SignificantBits (vendor bit
+                  depth) if present, else the storage dtype; float data: none.
+                  saturated fraction = fraction of voxels >= saturation value.
+    background    per detector class (camera | photon_counting | integrating |
+                  unknown): 'mip_percentile' (p-th percentile of the MIP, e.g.
+                  sCMOS camera offset) or 'constant' (photon counting: 0). The
+                  1st percentile of the MIP is ALWAYS reported as well.
+    Otsu mask     Otsu (1979) threshold on the channel MIP (exact integer
+                  histogram; 256 bins for float data); mask = MIP > threshold.
+                  'mean above background' = mean(MIP[mask]) - background.
+    display       linear; lo/hi = render.fl_percentiles / tl_percentiles of the
+                  SAME projection lmproc render used (identical to the PNG
+                  ranges); greyscale; block-averaged to <= figure_panel_max_px
+                  for the figure only; calibrated scale bar via
+                  lmproc.scalebar (no calibration -> no bar, reason listed).
+    No pixel is altered in any output; nothing non-linear is applied.
+
+Credit: Reilly Perovich (ORCID 0009-0002-2767-9060).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+from improc import provenance as _prov   # disclosed provenance record in metadata (docs/PROVENANCE.md)
+
+AUTHOR = "Reilly Perovich, ORCID 0009-0002-2767-9060"
+ORCID_URL = "https://orcid.org/0009-0002-2767-9060"
+
+# ---------------------------------------------------------------------------
+# configuration
+# ---------------------------------------------------------------------------
+# Documented in config/lmproc/blocks/analysis.yaml; used only for keys missing from
+# an older config so that old configs keep working.
+DEFAULTS = {
+    "output_root": None,              # null = the session folders of output_root
+    "combined_dir": "analysis_ALL",   # lmproc/combine.py: <session>/<combined_dir>/<base>__analysis_ALL.pdf
+    "figure_panel_max_px": 1024,
+    "intensity": {
+        "projection": "z_and_t",      # MIP over Z (t=0) 'z_t0' or over Z and T 'z_and_t'
+        "percentiles": [1, 50, 99, 99.99],
+        "table_percentiles": [0.1, 1, 5, 25, 50, 75, 95, 99, 99.9, 99.99],
+        "histogram_max_bins": 1024,
+        "float_bins": 256,
+        "background": {
+            "camera": {"method": "mip_percentile", "percentile": 1.0},
+            "photon_counting": {"method": "constant", "value": 0.0},
+            "integrating": {"method": "mip_percentile", "percentile": 1.0},
+            "unknown": {"method": "mip_percentile", "percentile": 1.0},
+        },
+        "skip_channel_types": ["MeanArrivalTime"],
+        "z_profile_percentile": 99.0,
+        "otsu_min_mask_fraction": 0.001,
+    },
+    "spectral": {
+        "axis_nm": [350, 800],
+        "min_channels_for_profile": 2,
+        "laser_min_intensity_percent": 0.0,   # a LIF laser line is 'on' when IntensityDev > this
+        "cellsens_band_regex": r"^B(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)$",
+        "cellsens_dichroic_regex": r"^D\d+(?:/\d+)+",
+    },
+    "flim": {},
+}
+
+
+def _deep_merge(a: dict, b: dict) -> dict:
+    out = dict(a)
+    for k, v in (b or {}).items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+# Block file shipped with this repository, and the relative path used by earlier
+# versions of this package (still accepted in `analysis_config`, mapped to the new one
+# when no file exists at the old place).
+BLOCK_FILE = os.path.join("config", "lmproc", "blocks", "analysis.yaml")
+LEGACY_BLOCK_FILES = {"config/blocks/analysis.yaml": BLOCK_FILE}
+
+
+def settings(cfg: dict, repo: str | None = None) -> dict:
+    """analysis settings = DEFAULTS <- config/lmproc/blocks/analysis.yaml <- cfg['analysis'].
+    The block file is cfg['analysis_config'] (relative to the repo) or
+    config/lmproc/blocks/analysis.yaml. `repo` = the repository root
+    (default: the folder above this package)."""
+    import yaml
+    a = dict(DEFAULTS)
+    repo = repo or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    p = cfg.get("analysis_config") or BLOCK_FILE
+    if not os.path.isabs(p):
+        legacy = LEGACY_BLOCK_FILES.get(str(p).replace("\\", "/"))
+        if legacy and not os.path.exists(os.path.join(repo, p)):
+            p = legacy
+        p = os.path.join(repo, p)
+    if os.path.exists(p):
+        with open(p, encoding="utf8") as fh:
+            a = _deep_merge(a, (yaml.safe_load(fh) or {}).get("analysis") or {})
+        a["_block_file"] = p
+    return _deep_merge(a, cfg.get("analysis") or {})
+
+
+# ---------------------------------------------------------------------------
+# figure style (figure-style rules: open frame, 3-size ladder, Type-42 fonts,
+# 300-dpi PNG + vector PDF, colour-blind-safe Okabe-Ito palette)
+# ---------------------------------------------------------------------------
+STYLE_RC = {
+    "font.family": "sans-serif", "font.sans-serif": ["DejaVu Sans"],
+    "font.size": 8, "axes.labelsize": 8, "axes.titlesize": 8, "legend.fontsize": 7,
+    "xtick.labelsize": 6, "ytick.labelsize": 6, "axes.linewidth": 0.6,
+    "xtick.direction": "out", "ytick.direction": "out", "xtick.major.size": 3, "ytick.major.size": 3,
+    "xtick.major.width": 0.6, "ytick.major.width": 0.6, "axes.spines.top": False,
+    "axes.spines.right": False, "axes.grid": False, "legend.frameon": False,
+    "figure.dpi": 100, "savefig.dpi": 300, "axes.titleweight": "normal", "axes.titlelocation": "left",
+    "lines.linewidth": 1.2, "patch.linewidth": 0.6, "pdf.fonttype": 42, "ps.fonttype": 42,
+    "image.interpolation": "nearest",
+}
+# Okabe & Ito (2008) colour-blind-safe palette, bound to lmproc channel colours
+OKABE_ITO = {"green": "#009E73", "red": "#D55E00", "magenta": "#CC79A7", "blue": "#0072B2",
+             "cyan": "#56B4E9", "yellow": "#E69F00", "grey": "#000000", None: "#000000"}
+ALARM = "#D55E00"           # saturation line (alarm hue; never a data series colour in that panel)
+NEUTRAL = "#555555"
+
+
+def chan_colour(ch: dict, k: int = 0) -> str:
+    seq = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#000000", "#F0E442"]
+    c = ch.get("colour")
+    return OKABE_ITO[c] if c in OKABE_ITO and c is not None else seq[k % len(seq)]
+
+
+def style():
+    import matplotlib as mpl
+    return mpl.rc_context(STYLE_RC)
+
+
+# ---------------------------------------------------------------------------
+# writing (rule: never overwrite - an existing file is moved aside)
+# ---------------------------------------------------------------------------
+def _aside(path: str):
+    from .convert import move_aside
+    move_aside(path)
+
+
+def save_figure(fig, stem: str, title: str, description: str, versions: dict) -> list:
+    """stem + '.pdf' (vector) and '.png' (300 dpi). Author/ORCID in metadata."""
+    sw = f"lmproc {versions.get('lmproc')} (git {versions.get('git_commit')}, tree {versions.get('git_tree_lmproc')})"
+    out = []
+    for ext in (".pdf", ".png"):
+        p = stem + ext
+        _aside(p)
+        if ext == ".pdf":
+            md = {"Author": AUTHOR, "Title": title, "Subject": description[:2000], "Creator": sw,
+                  "Keywords": ORCID_URL}
+        else:
+            md = {"Author": AUTHOR, "Title": title, "Description": description[:2000], "Software": sw,
+                  "Source": ORCID_URL}
+        fig.savefig(p, metadata=md, dpi=300, bbox_inches="tight")
+        (_prov.embed_pdf if ext == ".pdf" else _prov.embed_png)(p, "lmproc", "analyse")   # metadata only
+        out.append(p)
+    return out
+
+
+def write_csv(df, path: str):
+    _aside(path)
+    df.to_csv(path, index=False)
+    return path
+
+
+def write_json(obj, path: str):
+    _aside(path)
+    with open(path, "w", encoding="utf8") as fh:
+        json.dump(obj, fh, indent=1, default=_json_default)
+    return path
+
+
+def _json_default(o):
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating,)):
+        return None if not np.isfinite(o) else float(o)
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    return str(o)
+
+
+def sha256_text(s: str) -> str:
+    return hashlib.sha256(s.encode("utf8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# OME-TIFF access (tifffile; independent of Bio-Formats)
+# ---------------------------------------------------------------------------
+def _strip(tag: str) -> str:
+    return tag.split("}")[-1]
+
+
+def _f(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+_LEN_UM = {"um": 1.0, "\u00b5m": 1.0, "\u03bcm": 1.0, "nm": 1e-3, "mm": 1e3, "cm": 1e4, "m": 1e6, "pm": 1e-6}
+_TIME_S = {"s": 1.0, "ms": 1e-3, "\u00b5s": 1e-6, "us": 1e-6, "ns": 1e-9, "min": 60.0, "h": 3600.0}
+
+
+class OmeStack:
+    """Read-only view of a single-image OME-TIFF: sizes, calibration, plane map."""
+
+    def __init__(self, path: str):
+        import tifffile
+        self.path = path
+        self.tf = tifffile.TiffFile(path)
+        self.pages = self.tf.pages
+        xml = self.tf.ome_metadata or ""
+        self.ome_xml_bytes = len(xml)
+        root = ET.fromstring(xml) if xml else None
+        img = pix = None
+        if root is not None:
+            for e in root:
+                if _strip(e.tag) == "Image":
+                    img = e
+                    break
+            if img is not None:
+                for e in img:
+                    if _strip(e.tag) == "Pixels":
+                        pix = e
+        p0 = self.pages[0]
+        if pix is None:                           # plain TIFF: one channel, pages = planes
+            self.sx, self.sy = p0.imagewidth, p0.imagelength
+            self.sz, self.sc, self.st = len(self.pages), 1, 1
+            self.order = "XYZCT"
+            self.px_x = self.px_y = self.px_z = None
+            self.sig_bits = None
+            self.channels = [{"index": 0, "name": None}]
+            self.planes = {}
+            self.tiffdata = []
+            self.time_increment_s = None
+            self.image_name = os.path.basename(path)
+        else:
+            a = pix.attrib
+            self.image_name = img.get("Name")
+            self.sx, self.sy = int(a["SizeX"]), int(a["SizeY"])
+            self.sz, self.sc, self.st = int(a.get("SizeZ", 1)), int(a.get("SizeC", 1)), int(a.get("SizeT", 1))
+            self.order = a.get("DimensionOrder", "XYZCT")
+            self.px_x = self._len(a.get("PhysicalSizeX"), a.get("PhysicalSizeXUnit", "\u00b5m"))
+            self.px_y = self._len(a.get("PhysicalSizeY"), a.get("PhysicalSizeYUnit", "\u00b5m"))
+            self.px_z = self._len(a.get("PhysicalSizeZ"), a.get("PhysicalSizeZUnit", "\u00b5m"))
+            self.sig_bits = int(a["SignificantBits"]) if a.get("SignificantBits") else None
+            ti = _f(a.get("TimeIncrement"))
+            self.time_increment_s = None if ti is None else ti * _TIME_S.get(a.get("TimeIncrementUnit", "s"), 1.0)
+            self.channels, self.planes, self.tiffdata = [], {}, []
+            for e in pix:
+                t = _strip(e.tag)
+                if t == "Channel":
+                    ex = _f(e.get("ExcitationWavelength"))
+                    em = _f(e.get("EmissionWavelength"))
+                    self.channels.append({
+                        "index": len(self.channels), "name": e.get("Name"),
+                        "samples_per_pixel": int(e.get("SamplesPerPixel", 1)),
+                        "excitation_nm": None if ex is None else ex * _LEN_UM.get(e.get("ExcitationWavelengthUnit", "nm"), 1e-3) * 1e3,
+                        "emission_nm": None if em is None else em * _LEN_UM.get(e.get("EmissionWavelengthUnit", "nm"), 1e-3) * 1e3,
+                        "fluor": e.get("Fluor"), "illumination": e.get("IlluminationType"),
+                        "acquisition_mode": e.get("AcquisitionMode"), "contrast": e.get("ContrastMethod")})
+                elif t == "Plane":
+                    k = (int(e.get("TheZ", 0)), int(e.get("TheC", 0)), int(e.get("TheT", 0)))
+                    dtv = _f(e.get("DeltaT"))
+                    ex_t = _f(e.get("ExposureTime"))
+                    self.planes[k] = {"delta_t_s": None if dtv is None else dtv * _TIME_S.get(e.get("DeltaTUnit", "s"), 1.0),
+                                      "position_z": _f(e.get("PositionZ")),
+                                      "exposure_s": None if ex_t is None else ex_t * _TIME_S.get(e.get("ExposureTimeUnit", "s"), 1.0)}
+                elif t == "TiffData":
+                    self.tiffdata.append(e.attrib)
+        self.spp = p0.samplesperpixel
+        self.dtype = p0.dtype.newbyteorder("=")
+        self.is_rgb = self.spp > 1
+        self.nc = self.sc // self.spp if self.is_rgb and self.sc >= self.spp else (1 if self.is_rgb else self.sc)
+        self.map = self._plane_map()
+
+    @staticmethod
+    def _len(v, unit):
+        v = _f(v)
+        return None if v is None else v * _LEN_UM.get(unit or "\u00b5m", 1.0)
+
+    def _plane_map(self) -> dict:
+        """(z, c, t) -> IFD index. Per-plane TiffData (lmproc writes one per
+        IFD) wins; otherwise the IFDs follow DimensionOrder (OME rule)."""
+        m = {}
+        per_plane = [d for d in self.tiffdata if "FirstZ" in d or "FirstC" in d or "FirstT" in d]
+        if per_plane and all(int(d.get("PlaneCount", 1)) == 1 for d in per_plane):
+            for d in per_plane:
+                m[(int(d.get("FirstZ", 0)), int(d.get("FirstC", 0)), int(d.get("FirstT", 0)))] = int(d.get("IFD", 0))
+            return m
+        nc = self.nc
+        sizes = {"Z": self.sz, "C": nc, "T": self.st}
+        dims = [d for d in self.order[2:]]          # e.g. 'ZCT' (first varies fastest)
+        n = self.sz * nc * self.st
+        for i in range(min(n, len(self.pages))):
+            r, idx = i, {}
+            for d in dims:
+                idx[d] = r % sizes[d]
+                r //= sizes[d]
+            m[(idx["Z"], idx["C"], idx["T"])] = i
+        return m
+
+    def plane(self, z: int, c: int, t: int) -> np.ndarray:
+        a = self.pages[self.map[(z, c, t)]].asarray()
+        return a.astype(a.dtype.newbyteorder("="), copy=False)
+
+    def close(self):
+        self.tf.close()
+
+
+# ---------------------------------------------------------------------------
+# exact statistics from integer histograms
+# ---------------------------------------------------------------------------
+class Hist:
+    """Exact value histogram of one channel. Integer data: one bin per integer
+    value (offset for signed types). Float data: values are kept and binned
+    at the end (float_bins) - percentiles stay exact."""
+
+    def __init__(self, dtype):
+        self.dtype = np.dtype(dtype)
+        # exact one-bin-per-value histograms for <= 16-bit integers; wider
+        # integer types (32-bit) keep the values like float data (no 4e9-bin array)
+        self.is_int = np.issubdtype(self.dtype, np.integer) and self.dtype.itemsize <= 2
+        self.counts = None
+        self.offset = int(np.iinfo(self.dtype).min) if self.is_int else 0
+        self.vals = []
+        self.n = 0
+
+    def add(self, a: np.ndarray):
+        a = np.asarray(a)
+        self.n += a.size
+        if self.is_int:
+            v = a.ravel().astype(np.int64) - self.offset if self.offset else a.ravel()
+            c = np.bincount(v, minlength=0)
+            if self.counts is None:
+                self.counts = c.astype(np.int64)
+            else:
+                if len(c) > len(self.counts):
+                    self.counts = np.pad(self.counts, (0, len(c) - len(self.counts)))
+                self.counts[: len(c)] += c
+        else:
+            self.vals.append(a.ravel().astype(np.float64))
+
+    def _arr(self):
+        return np.concatenate(self.vals) if self.vals else np.zeros(0)
+
+    def values_counts(self):
+        """(values, counts) of the non-empty integer bins."""
+        nz = np.nonzero(self.counts)[0]
+        return nz + self.offset, self.counts[nz]
+
+    def stats(self, pcts) -> dict:
+        if self.n == 0:
+            return {"n": 0}
+        if self.is_int:
+            v, c = self.values_counts()
+            vf = v.astype(np.float64)
+            mean = float((vf * c).sum() / c.sum())
+            var = float(((vf - mean) ** 2 * c).sum() / c.sum())
+            cdf = np.cumsum(c)
+            pv = {p: float(v[np.searchsorted(cdf, p / 100.0 * cdf[-1] - 1e-9 * cdf[-1], side="left")])
+                  for p in pcts}
+            return {"n": int(c.sum()), "min": float(v[0]), "max": float(v[-1]), "mean": mean,
+                    "sd": math.sqrt(var), "median": pv.get(50) if 50 in pv else percentile_counts(v, c, 50),
+                    "percentiles": pv}
+        a = self._arr()
+        a = a[np.isfinite(a)]
+        pv = {p: float(np.percentile(a, p, method="inverted_cdf")) for p in pcts} if a.size else {}
+        return {"n": int(a.size), "min": float(a.min()) if a.size else None, "max": float(a.max()) if a.size else None,
+                "mean": float(a.mean()) if a.size else None, "sd": float(a.std()) if a.size else None,
+                "median": float(np.percentile(a, 50, method="inverted_cdf")) if a.size else None,
+                "percentiles": pv}
+
+    def count_ge(self, thr) -> int:
+        if thr is None:
+            return 0
+        if self.is_int:
+            i = int(math.ceil(thr)) - self.offset
+            return int(self.counts[max(i, 0):].sum()) if self.counts is not None and i < len(self.counts) else 0
+        a = self._arr()
+        return int((a >= thr).sum())
+
+    def plot_bins(self, max_bins: int, float_bins: int):
+        """(lo, hi, counts, mode) of the PLOTTED bins (inclusive integer edges).
+        Integer data spanning <= max_bins values: one bin per value ('linear').
+        Wider integer ranges (e.g. 16-bit camera data): bin 0 alone, then
+        geometrically spaced integer bins 1..max ('log'); the figure then shows
+        counts / bin width (voxels per grey value) on a symmetric-log x axis.
+        Float data: float_bins equal bins."""
+        if self.is_int:
+            v, c = self.values_counts()
+            lo, hi = int(v[0]), int(v[-1])
+            if hi - lo + 1 <= max_bins:
+                edges = np.arange(lo, hi + 2)
+                mode = "linear"
+            else:
+                neg = np.arange(lo, min(0, hi) + 1) if lo < 0 else np.zeros(0, np.int64)
+                start = max(lo, 0)
+                pos = np.unique(np.round(np.geomspace(max(start, 1), hi + 1, max_bins)).astype(np.int64))
+                edges = np.unique(np.concatenate([neg, [start] if start == 0 else [], pos, [hi + 1]])).astype(np.int64)
+                mode = "log"
+            idx = np.searchsorted(edges, v, side="right") - 1
+            cnt = np.bincount(idx, weights=c, minlength=len(edges) - 1)[: len(edges) - 1]
+            return edges[:-1].astype(float), (edges[1:] - 1).astype(float), cnt.astype(np.int64), mode
+        a = self._arr()
+        a = a[np.isfinite(a)]
+        cnt, e = np.histogram(a, bins=float_bins)
+        return e[:-1], e[1:], cnt, "float"
+
+
+def percentile_counts(v, c, p) -> float:
+    cdf = np.cumsum(c)
+    return float(v[np.searchsorted(cdf, p / 100.0 * cdf[-1] - 1e-9 * cdf[-1], side="left")])
+
+
+def percentile_exact(a: np.ndarray, p) -> float:
+    return float(np.percentile(np.asarray(a).ravel(), p, method="inverted_cdf"))
+
+
+def otsu_threshold(img: np.ndarray, float_bins: int = 256) -> float:
+    """Otsu (1979) threshold maximising the between-class variance. Integer
+    images use one bin per integer value (same result as
+    skimage.filters.threshold_otsu on integer input); float images use
+    float_bins bins (bin centres). Foreground = img > threshold."""
+    a = np.asarray(img).ravel()
+    a = a[np.isfinite(a)] if a.dtype.kind == "f" else a
+    if a.size == 0 or a.min() == a.max():
+        return float(a.min()) if a.size else float("nan")
+    if a.dtype.kind in "ui":
+        lo = int(a.min())
+        counts = np.bincount((a.astype(np.int64) - lo))
+        centres = np.arange(len(counts), dtype=np.float64) + lo
+    else:
+        counts, edges = np.histogram(a, bins=float_bins)
+        centres = (edges[:-1] + edges[1:]) / 2
+    counts = counts.astype(np.float64)
+    w1 = np.cumsum(counts)
+    w2 = np.cumsum(counts[::-1])[::-1]
+    m1 = np.cumsum(counts * centres) / np.maximum(w1, 1e-300)
+    m2 = (np.cumsum((counts * centres)[::-1]) / np.maximum(w2[::-1], 1e-300))[::-1]
+    var = w1[:-1] * w2[1:] * (m1[:-1] - m2[1:]) ** 2
+    return float(centres[:-1][int(np.argmax(var))])
+
+
+def saturation_value(dtype, sig_bits):
+    dtype = np.dtype(dtype)
+    if not np.issubdtype(dtype, np.integer):
+        return None, "float data: no saturation value"
+    full = int(np.iinfo(dtype).max)
+    if sig_bits and 0 < sig_bits < dtype.itemsize * 8:
+        return float(2 ** sig_bits - 1), f"2^{sig_bits}-1 (OME SignificantBits = {sig_bits})"
+    return float(full), f"dtype {dtype} maximum" + (f" (SignificantBits = {sig_bits})" if sig_bits else "")
+
+
+def detector_class(row: dict, ch: dict) -> str:
+    """camera | photon_counting | integrating | unknown (selects the
+    background rule). From the catalogue channel record and the source type."""
+    ct = (ch.get("channel_type") or "").lower()
+    if ct == "photoncounting":
+        return "photon_counting"
+    if ct == "photonintegration":
+        return "integrating"
+    ext = os.path.splitext(str(row.get("path", "")))[1].lower()
+    if ext in (".vsi", ".nd2", ".czi") and ch.get("role") != "RGB":
+        return "camera"
+    return "unknown"
+
+
+def block_mean(a: np.ndarray, f: int) -> np.ndarray:
+    if f <= 1:
+        return a
+    h, w = (a.shape[0] // f) * f, (a.shape[1] // f) * f
+    b = a[:h, :w].astype(np.float32)
+    return b.reshape(h // f, f, w // f, f, *a.shape[2:]).mean(axis=(1, 3))
+
+
+# ---------------------------------------------------------------------------
+# per-series driver
+# ---------------------------------------------------------------------------
+def _num(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _json_cell(v, default):
+    if isinstance(v, str) and v.strip():
+        try:
+            return json.loads(v)
+        except ValueError:
+            return default
+    return v if isinstance(v, (list, dict)) else default
+
+
+def analysis_dir(row: dict, acfg: dict) -> str:
+    root = acfg.get("output_root")
+    if root:
+        return os.path.join(root, str(row["out_folder"]), "analysis")
+    return os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "analysis")
+
+
+def meta_dir_of(row: dict) -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta")
+
+
+def input_identity(row: dict) -> dict:
+    """What an analysis is derived from: OME-TIFF bytes + the plane SHA-256
+    list recorded (and verified) at conversion, source file SHA-256 and an
+    id = sha256('<source path>::<series>')."""
+    rp = os.path.join(meta_dir_of(row), row["out_base"] + ".conversion.json")
+    conv = {}
+    if os.path.exists(rp):
+        with open(rp, encoding="utf8") as fh:
+            conv = json.load(fh)
+    ph = conv.get("plane_sha256") or []
+    return {
+        "ome_tiff": row["out_tif"],
+        "ome_tiff_bytes": os.path.getsize(row["out_tif"]) if os.path.exists(row["out_tif"]) else None,
+        "conversion_json": rp if conv else None,
+        "conversion_status": conv.get("status"),
+        "plane_sha256_digest": sha256_text("".join(ph)) if ph else None,
+        "n_planes_hashed": len(ph),
+        "source": row.get("path"), "source_series": int(row.get("series", 0)),
+        "source_series_id_sha256": sha256_text(f"{row.get('path')}::{int(row.get('series', 0))}"),
+        "source_sha256": conv.get("source_used_files_sha256") or {},
+    }
+
+
+def already_analysed(row: dict, acfg: dict) -> bool:
+    p = os.path.join(analysis_dir(row, acfg), row["out_base"] + "__analysis.json")
+    if not os.path.exists(p):
+        return False
+    try:
+        with open(p, encoding="utf8") as fh:
+            j = json.load(fh)
+        ident = input_identity(row)
+        return (j.get("status") == "ok" and j.get("inputs", {}).get("plane_sha256_digest") == ident["plane_sha256_digest"]
+                and j.get("inputs", {}).get("ome_tiff_bytes") == ident["ome_tiff_bytes"])
+    except Exception:
+        return False
+
+
+def load_projection(row: dict, st: OmeStack, mode: str):
+    """(P [C,y,x(,s)], bin, source text). The projection lmproc render used
+    (proj.npz: t0 = MIP over Z at t=0, tmax = over Z and T) so display ranges
+    are identical to the PNGs; recomputed from the OME-TIFF if absent."""
+    p = os.path.join(meta_dir_of(row), row["out_base"] + ".proj.npz")
+    if os.path.exists(p):
+        d = np.load(p)
+        key = "tmax" if (mode == "z_and_t" and "tmax" in d.files) else "t0"
+        return d[key], int(d["bin"]), f"{os.path.basename(p)}[{key}]"
+    return None, 1, "recomputed from OME-TIFF (no proj.npz)"
+
+
+def analyse_series(row: dict, cfg: dict, versions: dict, acfg: dict | None = None,
+                   lif_occurrence: int = 0, log=print) -> dict:
+    """All analysis products of one converted series. Returns
+    {'index': [...], 'skipped': [...], 'spectral_missing': [...], 'status': ..., 'errors': [...]}.
+    status is 'ok' when every track ran, including tracks that skipped by design (no such data, not
+    applicable); it is 'partial' when the spectral track raised, the LIF structure could not be read, the FLIM
+    module was unavailable or a FLIM image raised. 'errors' lists those failures; they are also rows of
+    'skipped'. <base>__analysis.json records the same status, so a 'partial' series is analysed again on the
+    next run (already_analysed requires 'ok')."""
+    from . import scalebar as sbar
+    from . import spectral as spx
+    import pandas as pd
+
+    acfg = acfg or settings(cfg)
+    icfg = acfg["intensity"]
+    base = row["out_base"]
+    out_dir = analysis_dir(row, acfg)
+    os.makedirs(out_dir, exist_ok=True)
+    idx, skipped, missing = [], [], []
+    errors = []                                   # track failures: the series is not 'ok' (see docstring)
+    chans = _json_cell(row.get("channels"), [])
+    try:                                          # channels as written at conversion (e.g. CSMIP
+        with open(os.path.join(meta_dir_of(row), base + ".conversion.json"), encoding="utf8") as fh:
+            _cc = json.load(fh).get("channels")    # names inherited by lmproc/csmip.py)
+        if isinstance(_cc, list) and len(_cc) == len(chans):
+            chans = _cc
+    except (OSError, ValueError):
+        pass
+    ident = input_identity(row)
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    common_side = {"author": AUTHOR, "orcid": ORCID_URL, "created_utc": now, "inputs": ident,
+                   "software": versions, "lmproc_git_tree": versions.get("git_tree_lmproc"),
+                   "analysis_config": {k: v for k, v in acfg.items() if not k.startswith("_")},
+                   "analysis_config_file": acfg.get("_block_file"),
+                   "render_display": {k: cfg.get("render", {}).get(k) for k in ("fl_percentiles", "tl_percentiles")}}
+
+    st = OmeStack(row["out_tif"])
+    try:
+        nC = st.nc
+        if len(chans) < nC:                       # catalogue without channel table: neutral records
+            chans = chans + [{"index": c, "name": (st.channels[c]["name"] if c < len(st.channels) else None),
+                              "role": "UNKNOWN", "colour": None} for c in range(len(chans), nC)]
+        px, py, pz = st.px_x, st.px_y, st.px_z
+        sat, sat_rule = saturation_value(st.dtype, st.sig_bits)
+        P, pbin, psrc = load_projection(row, st, icfg["projection"])
+        timeseries, zstack = st.st > 1, st.sz > 1
+        stats_rows = []
+
+        # ---------------- one pass over the planes, per channel ---------------
+        per_ch = {}
+        for c in range(nC):
+            ch = chans[c]
+            if st.is_rgb or ch.get("role") == "RGB":
+                per_ch[c] = _rgb_pass(st, c)
+                continue
+            if (ch.get("channel_type") or "") in icfg["skip_channel_types"]:
+                skipped.append(dict(series=base, kind="intensity", channel=c,
+                                    reason=f"channel type {ch.get('channel_type')} (unit {ch.get('unit', 's')}) is "
+                                           "not an intensity; analysed by the FLIM track"))
+                continue
+            h = Hist(st.dtype)
+            mip0 = mipall = None
+            zprof, tprof = [], []
+            for t in range(st.st):
+                tsum, tn = 0.0, 0
+                for z in range(st.sz):
+                    a = st.plane(z, c, t)
+                    h.add(a)
+                    af = a.astype(np.float64)
+                    s_ = float(af.sum())
+                    tsum += s_
+                    tn += a.size
+                    if t == 0:
+                        zprof.append(dict(z_index=z, mean=s_ / a.size,
+                                          p_hi=percentile_exact(a, icfg["z_profile_percentile"]), n_pixels=a.size))
+                        mip0 = a.copy() if mip0 is None else np.maximum(mip0, a)
+                    mipall = a.copy() if mipall is None else np.maximum(mipall, a)
+                dtv = [st.planes.get((z, c, t), {}).get("delta_t_s") for z in range(st.sz)]
+                dtv = [v for v in dtv if v is not None]
+                tprof.append(dict(t_index=t, mean=tsum / tn, n_pixels=tn,
+                                  time_s=min(dtv) if dtv else (t * st.time_increment_s if st.time_increment_s else None)))
+            mip = mipall if (icfg["projection"] == "z_and_t" and timeseries) else mip0
+            per_ch[c] = dict(hist=h, mip=mip, zprof=zprof, tprof=tprof)
+
+        # ---------------- RGB images: histograms only -------------------------
+        if st.is_rgb or (chans and chans[0].get("role") == "RGB"):
+            res = _rgb_figure(row, st, per_ch, out_dir, base, acfg, versions, common_side, sat, sat_rule)
+            idx += res["index"]
+            stats_rows += res["stats"]
+            skipped.append(dict(series=base, kind="spectral", channel="",
+                                reason="colour-camera (RGB) brightfield image: no fluorescence detection bands"))
+        else:
+            for c in sorted(per_ch):
+                ch = chans[c]
+                d = per_ch[c]
+                dc = detector_class(row, ch)
+                bgc = icfg["background"].get(dc, icfg["background"]["unknown"])
+                mip = d["mip"]
+                p1_mip = percentile_exact(mip, 1.0)
+                if bgc["method"] == "constant":
+                    bg, bg_txt = float(bgc["value"]), f"constant {bgc['value']} ({dc})"
+                else:
+                    bg = percentile_exact(mip, bgc["percentile"])
+                    bg_txt = f"{bgc['percentile']}th percentile of the MIP ({dc})"
+                if row.get("series_class") == "deconvolved" or str(row.get("parent_is_decon")) == "True":
+                    bg_txt += "; deconvolved data: an intensity floor, not a camera offset"
+                thr = otsu_threshold(mip, icfg["float_bins"])
+                mask = mip > thr
+                nmask = int(mask.sum())
+                mv = mip[mask].astype(np.float64) if nmask else np.zeros(0)
+                pcts = sorted(set(icfg["table_percentiles"]) | set(icfg["percentiles"]))
+                s_all = d["hist"].stats(pcts)
+                hm = Hist(mip.dtype)
+                hm.add(mip)
+                s_mip = hm.stats(pcts)
+                for pop, s_, hh in (("all_voxels", s_all, d["hist"]), ("mip", s_mip, hm)):
+                    r = dict(series=base, channel=c, name=ch.get("name"), role=ch.get("role"), colour=ch.get("colour"),
+                             dye=ch.get("dye", ""), detector=ch.get("detector", ""), detector_class=dc,
+                             population=pop, n_pixels=s_["n"], min=s_.get("min"), max=s_.get("max"),
+                             mean=s_.get("mean"), median=s_.get("median"), sd=s_.get("sd"),
+                             saturation_value=sat, saturation_rule=sat_rule,
+                             saturated_n=hh.count_ge(sat), saturated_fraction=(hh.count_ge(sat) / s_["n"]) if s_["n"] else None,
+                             background=bg, background_method=bg_txt, mip_p1=p1_mip,
+                             otsu_threshold=thr, otsu_mask_n_pixels=nmask,
+                             otsu_mask_fraction=nmask / mip.size,
+                             otsu_flag=(f"mask < {icfg['otsu_min_mask_fraction'] * 100:g} % of pixels: threshold "
+                                        "dominated by a few bright outliers; mask statistics not representative")
+                             if nmask < icfg["otsu_min_mask_fraction"] * mip.size else "",
+                             mean_in_mask=float(mv.mean()) if nmask else None,
+                             sd_in_mask=float(mv.std()) if nmask else None,
+                             mean_above_background_in_mask=(float(mv.mean()) - bg) if nmask else None,
+                             projection=("MIP over Z and T" if (icfg["projection"] == "z_and_t" and timeseries) else
+                                         ("MIP over Z (t=0)" if zstack else "single plane")),
+                             size_z=st.sz, size_t=st.st, dtype=str(st.dtype),
+                             series_class=row.get("series_class", ""))
+                    for p, v in s_.get("percentiles", {}).items():
+                        r[f"p{p:g}"] = v
+                    stats_rows.append(r)
+                fig_res = _intensity_figure(row, st, c, ch, d, P, pbin, psrc, mip, cfg, acfg, versions,
+                                            common_side, sat, sat_rule, bg, bg_txt, thr, nmask, s_all, out_dir, base)
+                idx += fig_res["index"]
+                if fig_res.get("bar_missing"):
+                    pass
+            # z / t profiles (all analysed channels in one figure)
+            if zstack:
+                idx += _profile_figure("z", row, st, chans, per_ch, out_dir, base, acfg, versions, common_side, stats_rows)
+            if timeseries:
+                idx += _profile_figure("t", row, st, chans, per_ch, out_dir, base, acfg, versions, common_side, stats_rows)
+
+        if stats_rows:
+            fp = os.path.join(out_dir, f"{base}__intensity_stats.csv")
+            write_csv(pd.DataFrame(stats_rows), fp)
+            idx.append(dict(series=base, file=fp, kind="intensity_stats", channel="all", scale_bar_um="",
+                            notes="table only (no image panel)"))
+
+        # ---------------- spectral ---------------------------------------------
+        if not (st.is_rgb or (chans and chans[0].get("role") == "RGB")):
+            try:
+                sres = spx.analyse_spectral(row, st, chans, per_ch, stats_rows, out_dir, base, cfg, acfg, versions,
+                                            common_side, lif_occurrence=lif_occurrence)
+                idx += sres["index"]
+                skipped += sres["skipped"]
+                missing += sres["missing"]
+            except Exception as e:
+                skipped.append(dict(series=base, kind="spectral", channel="", reason=f"ERROR {e!r}"[:400]))
+                errors.append(f"spectral: {e!r}"[:400])
+
+        # ---------------- FLIM (separate track) ---------------------------------
+        if str(row.get("path", "")).lower().endswith(".lif"):
+            fres = run_flim_hook(row, out_dir, base, acfg, px, lif_occurrence, log=log)
+            idx += fres["index"]
+            skipped += fres["skipped"]
+            errors += fres.get("errors", [])
+    finally:
+        st.close()
+
+    status = "partial" if errors else "ok"
+    summ = dict(common_side, status=status, series=base, out_folder=row.get("out_folder"),
+                n_outputs=len(idx), outputs=[r["file"] for r in idx], skipped=skipped, errors=errors)
+    write_json(summ, os.path.join(out_dir, f"{base}__analysis.json"))
+    return {"index": idx, "skipped": skipped, "spectral_missing": missing, "status": status, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# FLIM hook (lmproc.flim is implemented by the FLIM track)
+# ---------------------------------------------------------------------------
+def flim_images_of(lif_path: str, name: str, occurrence: int = 0) -> list:
+    """Paths of the raw TCSPC images (liffile LifFlimImage) that ARE or lie
+    BELOW the LIF image `name` (k-th image of that path). LAS X stores the
+    raw FLIM data of acquisition 'X' as child element 'X/FLIM'; Bio-Formats
+    exposes only 'X'. Nesting is decided on the XML tree itself (the FLIM
+    Element is a descendant of X's Element; lmproc.catalog.xml_image_parents,
+    the same rule the catalogue uses), NOT on liffile's parent_image:
+    liffile 2026.2.16 resolves the parent by a case-insensitive path lookup, so
+    'a_1/FLIM' can be attributed to a differently-cased image 'A_1'."""
+    import liffile
+    from .catalog import xml_image_parents        # exact, case-sensitive XML nesting
+    out = []
+    with liffile.LifFile(lif_path) as lf:
+        images = list(lf.images)
+        same = [im for im in images if im.path == name]
+        if not same:
+            return []
+        me = same[min(occurrence, len(same) - 1)]
+        parents = xml_image_parents(images, getattr(lf, "xml_element", None))
+        for im in images:
+            if type(im).__name__ != "LifFlimImage":
+                continue
+            node = im                                # walk up the exact nesting
+            while node is not None and node is not me:
+                node = parents.get(id(node))
+            if node is me:
+                out.append(im.path)
+    return out
+
+
+def run_flim_hook(row, out_dir, base, acfg, um_per_px, occurrence=0, log=print) -> dict:
+    """FLIM track of one .lif series: {'index', 'skipped', 'errors'}. 'errors' holds the failures that make the
+    series not 'ok' (LIF structure unreadable, FLIM module unavailable, a FLIM image that raised); products that
+    lmproc.flim reports as not makeable (record with 'skipped') and a series without FLIM data are not errors."""
+    idx, skipped = [], []
+    try:
+        imgs = flim_images_of(row["path"], str(row.get("name")), occurrence)
+    except Exception as e:
+        reason = f"LIF structure not readable: {e!r}"[:300]
+        return {"index": [], "skipped": [dict(series=base, kind="flim", channel="", reason=reason)],
+                "errors": [f"flim: {reason}"]}
+    if not imgs:
+        return {"index": [], "skipped": [], "errors": []}           # not a FLIM acquisition
+    try:
+        from . import flim as _flim
+        fn = getattr(_flim, "analyse_lif_flim")
+    except (ImportError, AttributeError) as e:
+        for p in imgs:
+            skipped.append(dict(series=base, kind="flim", channel="", reason="flim: not available",
+                                detail=f"{type(e).__name__}: {e}"[:200], flim_image=p))
+        return {"index": [], "skipped": skipped,
+                "errors": [f"flim: not available ({type(e).__name__}: {e})"[:300]]}
+    errors = []
+    for p in imgs:
+        try:
+            res = fn(row["path"], p, out_dir, base, acfg.get("flim") or {}, um_per_px)
+            if isinstance(res, dict):
+                res = res.get("index") or res.get("outputs") or [res]
+            for r in (res or []):
+                if isinstance(r, dict) and r.get("skipped"):
+                    # a product flim.py could not make: record the reason, write no index row
+                    skipped.append(dict(series=base, kind=r.get("kind", "flim"), channel=r.get("channel", ""),
+                                        reason=str(r["skipped"])[:400], flim_image=p))
+                elif isinstance(r, dict):
+                    idx.append(dict(series=base, file=r.get("file", ""), kind=r.get("kind", "flim"),
+                                    channel=r.get("channel", ""), scale_bar_um=r.get("scale_bar_um", ""),
+                                    notes=r.get("notes", f"FLIM image {p}")))
+                else:
+                    idx.append(dict(series=base, file=str(r), kind="flim", channel="", scale_bar_um="",
+                                    notes=f"FLIM image {p}"))
+        except Exception as e:
+            skipped.append(dict(series=base, kind="flim", channel="", reason=f"flim ERROR {e!r}"[:400], flim_image=p))
+            errors.append(f"flim {p}: {e!r}"[:400])
+            log(f"analyse: FLIM {base} {p}: {e!r}"[:300])
+    return {"index": idx, "skipped": skipped, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# figures
+# ---------------------------------------------------------------------------
+def _display_panel(Pc, mip_full, pbin, ch, cfg, acfg, px, py):
+    """8-bit grey display of the channel projection with the SAME linear range
+    as lmproc render, block-averaged for the figure, calibrated scale bar."""
+    from . import render as rnd
+    from . import scalebar as sbar
+    rc = cfg.get("render", {})
+    src = Pc if Pc is not None else mip_full.astype(np.float32)
+    binf = pbin if Pc is not None else 1
+    pct = rc.get("tl_percentiles", [0.5, 99.5]) if ch.get("role") == "TL" else rc.get("fl_percentiles", [1.0, 99.99])
+    lo, hi = rnd.display_range(src, pct)
+    v = rnd.scale(src, lo, hi)
+    f2 = max(1, math.ceil(max(v.shape[:2]) / int(acfg.get("figure_panel_max_px", 1024))))
+    v2 = block_mean(v, f2)
+    arr = (np.clip(v2, 0, 1) * 255 + 0.5).astype(np.uint8)
+    arr, rec, why = sbar.bar_for(arr, px, py, binf * f2, rc)
+    return arr, dict(lo=lo, hi=hi, percentiles=list(pct), display_bin_total=binf * f2, proj_bin=binf,
+                     figure_bin=f2, scale_bar=rec, scale_bar_missing_reason=why)
+
+
+def _intensity_figure(row, st, c, ch, d, P, pbin, psrc, mip, cfg, acfg, versions, common_side, sat, sat_rule,
+                      bg, bg_txt, thr, nmask, s_all, out_dir, base):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+    import pandas as pd
+    icfg = acfg["intensity"]
+    Pc = P[c] if (P is not None and c < P.shape[0]) else None
+    arr, disp = _display_panel(Pc, mip, pbin, ch, cfg, acfg, st.px_x, st.px_y)
+    h = d["hist"]
+    lo_e, hi_e, cnt, w = h.plot_bins(icfg["histogram_max_bins"], icfg["float_bins"])
+    stem = os.path.join(out_dir, f"{base}__ch{c:02d}_intensity")
+    label = f"ch{c:02d} {ch.get('name') or 'unnamed'}"
+    dye = ch.get("dye") or ""
+    with style():
+        fig = plt.figure(figsize=(7.4, 3.2))
+        gs = fig.add_gridspec(1, 4, width_ratios=[1, 0.045, 0.62, 1.3], wspace=0.05)
+        a0, acb, a1 = fig.add_subplot(gs[0]), fig.add_subplot(gs[1]), fig.add_subplot(gs[3])
+        a0.imshow(arr, interpolation="nearest")
+        a0.set_xticks([]), a0.set_yticks([])
+        for s in a0.spines.values():
+            s.set_visible(False)
+        proj_txt = "MIP over Z and T" if (icfg["projection"] == "z_and_t" and st.st > 1) else \
+            ("MIP over Z" if st.sz > 1 else "single plane")
+        if row.get("series_class") == "cs_projection" and st.sz == 1:
+            proj_txt = "single plane (cellSens max-Z export)"
+        a0.set_title(f"{label}\n{proj_txt}, linear greyscale", loc="left")
+        sm = ScalarMappable(norm=Normalize(disp["lo"], disp["hi"]), cmap="gray")
+        cb = fig.colorbar(sm, cax=acb)
+        cb.set_label("Display range (raw counts)")
+        fig.canvas.draw()                          # colour bar = image height
+        pos = a0.get_position()
+        acb.set_position([pos.x1 + 0.012, pos.y0, 0.018, pos.height])
+        cb.set_ticks([disp["lo"], disp["hi"]])
+        if disp["scale_bar_missing_reason"]:
+            a0.text(0.01, 0.01, "no scale bar: uncalibrated", transform=a0.transAxes, color="w", fontsize=6,
+                    va="bottom")
+        width = (hi_e - lo_e + 1) if w != "float" else (hi_e - lo_e)
+        dens = cnt / width                         # voxels per grey value
+        ybot = dens[dens > 0].min() * 0.5 if (dens > 0).any() else 0.1
+        a1.stairs(np.where(dens > 0, dens, ybot), np.append(lo_e, hi_e[-1] + (1 if w != "float" else 0)),
+                  color="#000000", lw=0.7)       # neutral line: the alarm hue is reserved for saturation
+        a1.set_yscale("log")
+        a1.set_ylim(bottom=ybot)
+        if w == "log":
+            a1.set_xscale("symlog", linthresh=10, linscale=0.4)
+        xunit = {"linear": "one bin per value", "log": "log-spaced bins", "float": "equal bins"}[w]
+        a1.set_xlabel(f"Pixel value (raw counts, {st.dtype}; {xunit})")
+        a1.set_ylabel("Voxels per grey value (all Z, T)")
+        styles = {1: (0, (1, 1)), 50: "-", 99: (0, (4, 2)), 99.99: (0, (6, 1, 1, 1))}
+        for p in icfg["percentiles"]:
+            v = s_all["percentiles"].get(p)
+            if v is not None:
+                a1.axvline(v, color=NEUTRAL, lw=0.7, ls=styles.get(p, ":"), label=f"P{p:g} = {v:g}")
+        if sat is not None:
+            nsat = h.count_ge(sat)
+            satf = nsat / h.n if h.n else 0
+            a1.axvline(sat, color=ALARM, lw=0.9, ls="--",
+                       label=f"saturation {sat:g}: {nsat} voxels ({satf * 100:.2g} %)")
+        a1.legend(loc="upper right", fontsize=6, handlelength=2.2)
+        a1.set_title(f"Raw-count histogram\nn = {h.n:,} voxels".replace(",", " "), loc="left")
+        a1.margins(x=0.02)
+        desc = (f"{base} channel {c} ({ch.get('name')}; role {ch.get('role')}; dye '{dye}'). Left: {proj_txt}, "
+                f"linear display {disp['lo']:g}-{disp['hi']:g} counts (render percentiles {disp['percentiles']}), "
+                f"block-averaged x{disp['figure_bin']} for display. Right: histogram of all {h.n} voxels. "
+                f"Background {bg:g} ({bg_txt}); Otsu threshold {thr:g} on the MIP, {nmask} mask pixels.")
+        files = save_figure(fig, stem, f"{base} {label} intensity", desc, versions)
+        plt.close(fig)
+    # CSV of every plotted value
+    df = pd.DataFrame(dict(bin_lo=lo_e, bin_hi=hi_e, count=cnt,
+                           voxels_per_grey_value=cnt / ((hi_e - lo_e + 1) if w != "float" else (hi_e - lo_e))))
+    lines = [dict(bin_lo=None, bin_hi=None, count=None, marker=f"P{p:g}", value=s_all["percentiles"].get(p))
+             for p in icfg["percentiles"]]
+    if sat is not None:
+        lines.append(dict(marker="saturation", value=sat))
+    lines.append(dict(marker="display_lo", value=disp["lo"]))
+    lines.append(dict(marker="display_hi", value=disp["hi"]))
+    df = pd.concat([df.assign(marker="histogram", value=None), pd.DataFrame(lines)], ignore_index=True)
+    csvp = write_csv(df, stem + ".csv")
+    sb = disp["scale_bar"] or {}
+    side = dict(common_side, figure=files, csv=csvp, kind="intensity", channel=c, channel_record=ch,
+                projection_source=psrc, display=disp, saturation_value=sat, saturation_rule=sat_rule,
+                background=bg, background_method=bg_txt, otsu_threshold=thr, otsu_mask_n_pixels=nmask,
+                n_voxels=h.n, histogram_binning=w, percentile_method="inverted_cdf (exact)",
+                pixel_size_um={"x": st.px_x, "y": st.px_y, "z": st.px_z},
+                nonlinear_adjustment="none")
+    write_json(side, stem + ".json")
+    note = "" if not disp["scale_bar_missing_reason"] else f"no scale bar: {disp['scale_bar_missing_reason']}"
+    if nmask < acfg["intensity"]["otsu_min_mask_fraction"] * mip.size:
+        note = "; ".join(x for x in (note, f"QA: Otsu mask only {nmask} px (outlier-dominated)") if x)
+    return {"index": [dict(series=base, file=files[1], kind="intensity", channel=c,
+                           scale_bar_um=sb.get("scale_bar_um", ""), notes=note or "image panel + histogram")],
+            "bar_missing": bool(disp["scale_bar_missing_reason"])}
+
+
+def _profile_figure(axis, row, st, chans, per_ch, out_dir, base, acfg, versions, common_side, stats_rows):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    icfg = acfg["intensity"]
+    bgs = {r["channel"]: r["background"] for r in stats_rows if r["population"] == "mip"}
+    rows, notes = [], []
+    if axis == "z":
+        calib = st.px_z is not None and st.px_z > 0
+        xlab = "z position (\u00b5m, from first plane)" if calib else "z plane index (uncalibrated: no PhysicalSizeZ)"
+        if not calib:
+            notes.append("no PhysicalSizeZ in OME: plotted against plane index")
+    else:
+        calib = all(r["time_s"] is not None for d in per_ch.values() for r in d.get("tprof", []))
+        xlab = "Time (s, OME Plane DeltaT of the first plane of each time point)" if calib else "Time point index (uncalibrated)"
+        if not calib:
+            notes.append("no DeltaT/TimeIncrement in OME: plotted against time point index")
+    with style():
+        ncol = 2 if axis == "z" else 1
+        fig, axs = plt.subplots(1, ncol, figsize=(3.4 * ncol + 0.4, 2.8), squeeze=False)
+        axs = axs[0]
+        for k, c in enumerate(sorted(per_ch)):
+            d = per_ch[c]
+            ch = chans[c]
+            if "zprof" not in d:
+                continue
+            lab = f"ch{c:02d} {ch.get('name') or 'unnamed'}"
+            col = chan_colour(ch, k)
+            if axis == "z":
+                pr = d["zprof"]
+                x = [r["z_index"] * (st.px_z if calib else 1) for r in pr]
+                axs[0].plot(x, [r["mean"] for r in pr], color=col, marker="o", ms=2, lw=1, label=lab)
+                axs[1].plot(x, [r["p_hi"] for r in pr], color=col, marker="o", ms=2, lw=1, label=lab)
+                for xi, r in zip(x, pr):
+                    rows.append(dict(series=base, channel=c, name=ch.get("name"), z_index=r["z_index"],
+                                     z_um=xi if calib else None, mean=r["mean"],
+                                     **{f"p{icfg['z_profile_percentile']:g}": r["p_hi"]},
+                                     background=bgs.get(c), n_pixels=r["n_pixels"]))
+            else:
+                pr = d["tprof"]
+                x = [r["time_s"] if calib else r["t_index"] for r in pr]
+                m = [r["mean"] for r in pr]
+                b = bgs.get(c) or 0.0
+                ratio_raw = m[-1] / m[0] if m[0] else None
+                ratio_bg = (m[-1] - b) / (m[0] - b) if (m[0] - b) else None
+                axs[0].plot(x, m, color=col, marker="o", ms=2, lw=1,
+                            label=f"{lab}: last/first = {ratio_raw:.3g} (raw), {ratio_bg:.3g} (bg-sub.)"
+                            if ratio_raw is not None and ratio_bg is not None else lab)
+                for xi, r in zip(x, pr):
+                    rows.append(dict(series=base, channel=c, name=ch.get("name"), t_index=r["t_index"],
+                                     time_s=r["time_s"], mean=r["mean"], background=b, n_pixels=r["n_pixels"],
+                                     bleach_ratio_last_first_raw=ratio_raw,
+                                     bleach_ratio_last_first_bg_subtracted=ratio_bg))
+        if axis == "z":
+            axs[0].set_ylabel("Mean pixel value per plane (raw counts)")
+            axs[1].set_ylabel(f"{icfg['z_profile_percentile']:g}th percentile per plane (raw counts)")
+            axs[0].set_title("Mean intensity through the stack (t = 0)")
+            axs[1].set_title(f"{icfg['z_profile_percentile']:g}th percentile through the stack (t = 0)")
+        else:
+            axs[0].set_ylabel("Mean pixel value per time point (raw counts, all Z)")
+            axs[0].set_title("Intensity over time (bleaching ratio = last / first)")
+        for a in axs:
+            a.set_xlabel(xlab)
+            a.margins(0.04)
+        axs[0].legend(fontsize=6, loc="best")
+        n_pix = st.sx * st.sy
+        desc = (f"{base}: {'z' if axis == 'z' else 't'}-profile per channel, n = {n_pix} pixels per plane. "
+                + " ".join(notes))
+        stem = os.path.join(out_dir, f"{base}__{axis}_profile")
+        files = save_figure(fig, stem, f"{base} {axis}-profile", desc, versions)
+        plt.close(fig)
+    csvp = write_csv(pd.DataFrame(rows), stem + ".csv")
+    write_json(dict(common_side, figure=files, csv=csvp, kind=f"{axis}_profile", calibrated_axis=calib,
+                    notes=notes, pixel_size_z_um=st.px_z, time_increment_s=st.time_increment_s,
+                    percentile_method="inverted_cdf (exact)", n_pixels_per_plane=n_pix), stem + ".json")
+    return [dict(series=base, file=files[1], kind=f"{axis}_profile", channel="all", scale_bar_um="",
+                 notes="line plot (no image panel)" + ("; " + "; ".join(notes) if notes else ""))]
+
+
+def _rgb_pass(st: OmeStack, c: int) -> dict:
+    hs = [Hist(st.dtype) for _ in range(st.spp)]
+    for t in range(st.st):
+        for z in range(st.sz):
+            a = st.plane(z, c, t)
+            for s in range(st.spp):
+                hs[s].add(a[..., s])
+    return {"rgb_hists": hs}
+
+
+def _rgb_figure(row, st, per_ch, out_dir, base, acfg, versions, common_side, sat, sat_rule):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    icfg = acfg["intensity"]
+    idx, srows, rows = [], [], []
+    names = ["R", "G", "B"]
+    cols = {"R": "#D55E00", "G": "#009E73", "B": "#0072B2"}
+    for c, d in per_ch.items():
+        hs = d.get("rgb_hists")
+        if not hs:
+            continue
+        stem = os.path.join(out_dir, f"{base}__rgb_histogram" + (f"_c{c}" if len(per_ch) > 1 else ""))
+        with style():
+            fig, ax = plt.subplots(figsize=(3.6, 2.6))
+            for s, h in enumerate(hs):
+                lo_e, hi_e, cnt, w = h.plot_bins(icfg["histogram_max_bins"], icfg["float_bins"])
+                nm_ = names[s] if s < 3 else f"S{s}"
+                ax.step((lo_e + hi_e) / 2, cnt, where="mid", color=cols.get(nm_, NEUTRAL), lw=0.9, label=nm_)
+                for a_, b_, n_ in zip(lo_e, hi_e, cnt):
+                    rows.append(dict(sample=nm_, bin_lo=a_, bin_hi=b_, count=int(n_)))
+                s_ = h.stats(icfg["table_percentiles"])
+                r = dict(series=base, channel=f"{c}:{nm_}", name=nm_, role="RGB", population="all_voxels",
+                         n_pixels=s_["n"], min=s_["min"], max=s_["max"], mean=s_["mean"], median=s_["median"],
+                         sd=s_["sd"], saturation_value=sat, saturation_rule=sat_rule, saturated_n=h.count_ge(sat),
+                         saturated_fraction=h.count_ge(sat) / s_["n"])
+                for p, v in s_["percentiles"].items():
+                    r[f"p{p:g}"] = v
+                srows.append(r)
+            if sat is not None:
+                ax.axvline(sat, color=NEUTRAL, ls="--", lw=0.8, label=f"saturation {sat:g}")
+            ax.set_yscale("log")
+            ax.set_ylim(bottom=0.8)
+            ax.set_xlabel(f"Pixel value (raw, {st.dtype} per colour sample)")
+            ax.set_ylabel("Pixels per bin")
+            ax.set_title(f"Colour-camera histograms, n = {hs[0].n} pixels per sample", loc="left")
+            ax.legend(fontsize=6)
+            files = save_figure(fig, stem, f"{base} RGB histograms",
+                                f"{base}: histograms of the R, G and B samples (native values).", versions)
+            plt.close(fig)
+        csvp = write_csv(pd.DataFrame(rows), stem + ".csv")
+        write_json(dict(common_side, figure=files, csv=csvp, kind="rgb_histogram"), stem + ".json")
+        idx.append(dict(series=base, file=files[1], kind="rgb_histogram", channel=c, scale_bar_um="",
+                        notes="histograms only (owner rule for RGB brightfield); no image panel"))
+    return {"index": idx, "stats": srows}

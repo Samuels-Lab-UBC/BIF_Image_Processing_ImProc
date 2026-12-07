@@ -1,0 +1,158 @@
+# pyproject.toml -- packaging metadata of ImProc (PEP 621, setuptools backend).
+#
+# Purpose : makes the repository installable with pip as ONE distribution, `improc-microscopy`,
+#           that provides the import packages `lmproc` (with lmproc.qc, lmproc.tools), `emproc` (with
+#           emproc.vem, emproc.sem) and `improc` (provenance, imported by every arm's CLI; also
+#           `python -m improc provenance ...`), and three console scripts.
+# Build   : python -m pip install build ; python -m build          (writes dist/*.whl and dist/*.tar.gz)
+# Install : see docs/INSTALL.md. Short form:
+#             pip install "improc-microscopy[all] @ git+https://github.com/reillyperovich/ImProc@v1.0.0"
+# Name    : the PyPI name `improc` belongs to an unrelated project; the distribution is therefore
+#           called `improc-microscopy`. The import names (lmproc, emproc) are not changed by this.
+#
+# What pip CANNOT supply (read before choosing pip over conda)
+#   * a Java runtime (JVM), the Bio-Formats jar `bioformats_package.jar` and the bftools command-line
+#     tools are not Python packages. lmproc's pipeline (python -m lmproc / `lmproc`) starts the JVM
+#     with Bio-Formats for EVERY run, so it needs them; lmproc.qc and both emproc arms do not.
+#   * conda therefore remains the supported route for full functionality:
+#       conda env create -f environment-lmproc.yml      (bftools 8.0.0 + openjdk 17 + every Python package)
+#       conda env create -f environment-emproc.yml
+#     With a pip install, point lmproc at a JVM and the jar with LMPROC_JVM / LMPROC_BF_JAR
+#     (see lmproc/bf.py) or install `bftools` and `openjdk` from conda-forge/bioconda.
+#
+# Dependency floors
+#   Lower bounds, not pins. Each floor is the release series of the version in the pinned conda
+#   environments (environment-*.yml, *.lock.txt) on which the test suites were run; older versions
+#   may work but have not been tested. The exact tested builds stay in the lock files.
+#
+# Credit  : Reilly J. Perovich, https://orcid.org/0009-0002-2767-9060
+
+[build-system]
+requires = ["setuptools>=77", "wheel"]          # >=77: SPDX `license` expression and `license-files` (PEP 639)
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "improc-microscopy"
+version = "1.0.0"                                  # keep equal to lmproc.__version__ and emproc.__version__
+description = "Checked, repeatable processing of light- and electron-microscopy files: lossless vendor-to-OME-TIFF conversion with verification, calibrated renders, intensity/spectral/FLIM analysis and quality control (lmproc), volume EM and 2D SEM processing (emproc)."
+readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = ">=3.11"
+license = "Apache-2.0"
+# Licence, notice and third-party files carried in the wheel and the source archive (PEP 639).
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Reilly J. Perovich" }]
+maintainers = [{ name = "Reilly J. Perovich" }]
+keywords = [
+    "microscopy", "bioimaging", "image processing", "OME-TIFF", "Bio-Formats", "confocal",
+    "FLIM", "phasor", "spectral imaging", "electron microscopy", "FIB-SEM", "volume EM",
+    "SEM", "Dragonfly", "MRC", "reproducibility", "quality control",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Operating System :: Microsoft :: Windows",    # the platform the test suites and lock files were run on
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",      # the only version tested
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+# No "License ::" classifier: PEP 639 replaces it with the SPDX `license` field above.
+
+# REQUIRED core, derived from the imports of the code (module-level imports and the imports inside the
+# functions of the default steps). It is enough to import every package, to print the help of every
+# command, and to run: emproc.sem completely; the emproc.vem steps inventory, mrc, session-index and
+# versions; the lmproc.qc steps that need no scipy; and the lmproc rendering / analysis code (but NOT
+# the lmproc command, which needs [bioformats], see above).
+dependencies = [
+    "numpy>=2.4",          # every arm (module level)
+    "pandas>=3.1",         # lmproc (cli, catalog), lmproc.qc, lmproc.tools, emproc.vem steps (module level)
+    "PyYAML>=6.0",         # configuration loaders of every arm (module level in lmproc.cli, emproc.*.config)
+    "tifffile>=2026.3",    # OME-TIFF write/read-back: lmproc convert/verify, emproc.sem (all steps), emproc.vem export-compare
+    "Pillow>=13.0",        # lmproc.render (module level), lmproc.scalebar, lmproc.qc review-sheets
+    "matplotlib>=3.11",    # lmproc.analysis figures, lmproc.qc averages (module level), scale-bar font (DejaVu Sans)
+    "liffile>=2026.2.16",  # Leica .lif second reader: lmproc catalog/analysis/spectral/flim, lmproc.qc flim-flags, crosscheck_lif
+    "pypdf>=7.1",          # lmproc analyse: combined per-micrograph PDF (built after every analyse run)
+    "tzdata>=2026.6; sys_platform == 'win32'",   # IANA time zones for zoneinfo, which has none on Windows (lmproc catalog dates)
+]
+
+[project.optional-dependencies]
+# Vendor-file conversion with Bio-Formats (lmproc convert/catalog and the `lmproc` command, which starts
+# the JVM for every run). jpype1 is the Python-Java bridge; imagecodecs is the codec library recorded in
+# the run report; zarr reads very large tiled planes in bands during the tifffile read-back check.
+# STILL NEEDED and NOT installable with pip: a JVM and bioformats_package.jar (conda: openjdk, bftools).
+bioformats = [
+    "JPype1>=1.7",
+    "imagecodecs>=2026.3",
+    "zarr>=3.1",
+]
+# Fluorescence-lifetime analysis in lmproc.flim (fits and phasors). phasorpy itself pulls in xarray and
+# scikit-learn. PTU raw exports additionally need `ptufile`, which is optional, untested on real
+# exports and deliberately not listed (pip install ptufile).
+flim = [
+    "phasorpy>=0.7",
+    "scipy>=1.17",
+]
+# Second-level quality control (python -m lmproc.qc): scipy for intensity-metrics and flim-flags (module
+# level); requests only for `python -m lmproc.qc references --online`.
+qc = [
+    "scipy>=1.17",
+    "requests>=2.34",
+]
+# Volume EM beyond the core (emproc.vem): scipy for truez, morpho and traced; scikit-image for morpho;
+# zstandard to decode Dragonfly session records in session-read, export-compare, morpho, traced and mesh.
+# emproc.sem needs nothing beyond the core.
+em = [
+    "scipy>=1.17",
+    "scikit-image>=0.25",
+    "zstandard>=0.25",
+]
+# Everything above. Also what the two test suites need (tests/lmproc uses scikit-image once).
+all = [
+    "improc-microscopy[bioformats,flim,qc,em]",
+]
+
+[project.scripts]
+lmproc = "lmproc.cli:main"          # same as: python -m lmproc     (light microscopy pipeline)
+vemproc = "emproc.vem.cli:main"     # same as: python -m emproc.vem (volume EM, vEmProc)
+semproc = "emproc.sem.cli:main"     # same as: python -m emproc.sem (2D SEM, SEmProc)
+# No `improc` console script in 1.0.0: `python -m improc` (improc.cli) manages provenance only and does
+# not dispatch to the arms. Add one here if a top-level dispatcher is created.
+
+[project.urls]
+Homepage = "https://github.com/reillyperovich/ImProc"
+Source = "https://github.com/reillyperovich/ImProc"
+Documentation = "https://github.com/reillyperovich/ImProc#readme"
+Installation = "https://github.com/reillyperovich/ImProc/blob/v1.0.0/docs/INSTALL.md"
+Changelog = "https://github.com/reillyperovich/ImProc/blob/v1.0.0/CHANGELOG.md"
+Issues = "https://github.com/reillyperovich/ImProc/issues"
+"Author ORCID" = "https://orcid.org/0009-0002-2767-9060"
+"Author GitHub" = "https://github.com/reillyperovich"
+
+[tool.setuptools]
+# Explicit list: tests/, docs/, config/, macros/, tools/ are NOT importable packages of the distribution.
+packages = [
+    "improc",
+    "lmproc",
+    "lmproc.qc",
+    "lmproc.tools",
+    "emproc",
+    "emproc.vem",
+    "emproc.vem.steps",
+    "emproc.sem",
+    "emproc.sem.steps",
+]
+# Only the package data listed below goes into the wheel (MANIFEST.in governs the sdist only).
+include-package-data = false
+
+[tool.setuptools.package-data]
+# lmproc: the README is kept so that the installed lmproc/ folder holds exactly the files of the
+# repository's lmproc/ tree; lmproc records a git-style tree hash of that folder in every run.
+lmproc = ["README.md"]
+# Published lifetimes and spectra shipped with lmproc.qc (read by references and avg-summary).
+"lmproc.qc" = ["references/*"]
+emproc = ["README.md"]
+"emproc.vem" = ["README.md"]

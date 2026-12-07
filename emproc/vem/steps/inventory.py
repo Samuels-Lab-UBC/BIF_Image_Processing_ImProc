@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.vem.steps.inventory -- inventory every file under the configured data folders.
+
+Purpose
+    First step of a data survey. Walks each folder listed in the configuration, records every
+    readable file, and records every folder or file that cannot be read (for example "Access
+    is denied") instead of skipping it silently. Also flags duplicate copies (same file name
+    and byte size). File contents are not read and nothing is modified.
+    A configured root that is not a readable directory, an unreadable folder or an unreadable file
+    is a failure: it is listed in inventory_errors.csv and the step returns 1, because the
+    inventory is then incomplete.
+
+Inputs (configuration section `inventory`)
+    roots      list of folders to walk (read-only)
+Outputs (<work_dir>/inventory/)
+    inventory.csv           one row per readable file: root, reldir, name, ext, bytes,
+                            modified (local time, minute resolution), copies_same_name_size
+    inventory_errors.csv    one row per unreadable folder / file: path, error (the OS message)
+    inventory_summary.csv   per root and overall: files, GiB, unreadable_folders; and the
+                            overall count of files unique by name + size
+How to run
+    python -m emproc.vem --config <yaml> --steps inventory
+Runtime: scales with the number of files (metadata only).
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import datetime as dt
+import os
+
+import pandas as pd
+
+INVENTORY_COLUMNS = ["root", "reldir", "name", "ext", "bytes", "modified"]
+
+
+def run(cfg) -> int:
+    """Walk the roots and write the three inventory tables. Returns 1 if anything could not be read, else 0."""
+    out = cfg.out_dir("inventory")
+    rows, errors = [], []
+    for root in cfg.require("inventory", "roots"):
+        if not os.path.isdir(root):
+            errors.append((root, "root is not a readable directory"))
+            continue
+        # onerror collects unreadable folders; os.walk would otherwise hide them.
+        for dirpath, _dirs, files in os.walk(root, onerror=lambda e: errors.append((str(e.filename), str(e)))):
+            for name in files:
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(full)
+                except OSError as e:
+                    errors.append((full, str(e)))
+                    continue
+                rows.append(dict(root=root, reldir=os.path.relpath(dirpath, root), name=name,
+                                 ext=os.path.splitext(name)[1].lower(), bytes=st.st_size,
+                                 modified=dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")))
+
+    inv = pd.DataFrame(rows, columns=INVENTORY_COLUMNS).sort_values(["root", "reldir", "name"])
+    # A "duplicate" is the same name AND size; content identity must be confirmed by a checksum.
+    inv["copies_same_name_size"] = inv.groupby(["name", "bytes"])["name"].transform("size")
+    err = pd.DataFrame(errors, columns=["path", "error"])
+    inv.to_csv(out / "inventory.csv", index=False)
+    err.to_csv(out / "inventory_errors.csv", index=False)
+
+    def gib(b):
+        return round(b / 2**30, 1)
+
+    summary = [dict(scope=r, files=len(g), GiB=gib(g.bytes.sum()),
+                    unreadable_folders=int(err.path.astype(str).str.startswith(r).sum()))
+               for r, g in inv.groupby("root")]
+    uniq = inv.drop_duplicates(["name", "bytes"])
+    summary.append(dict(scope="ALL ROOTS", files=len(inv), GiB=gib(inv.bytes.sum()), unreadable_folders=len(err)))
+    summary.append(dict(scope="ALL ROOTS, unique by name+size", files=len(uniq), GiB=gib(uniq.bytes.sum()),
+                        unreadable_folders=len(err)))
+    summ = pd.DataFrame(summary)
+    summ.to_csv(out / "inventory_summary.csv", index=False)
+    print(summ.to_string(index=False))
+    print(f"wrote inventory.csv ({len(inv)} files), inventory_errors.csv ({len(err)}) and inventory_summary.csv in {out}")
+    if len(err):
+        print(f"FAILED: {len(err)} root(s), folder(s) or file(s) could not be read; the inventory is incomplete "
+              f"(see inventory_errors.csv)")
+        return 1
+    return 0

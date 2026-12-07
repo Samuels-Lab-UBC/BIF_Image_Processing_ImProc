@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.dedupe - (i) separator-aware path exclusion, (ii) duplicate detection
+BY CONTENT, so that the same pixels are never converted twice even when a
+backup copy (e.g. backup/, <name>_backup_*/) sits under the same
+source root as the original.
+
+Passes (lmproc.catalog.classify_files / build_catalog):
+    (a)  content key (this module, find_content_duplicates)
+    (a2) pixel-only key: .ets / .oif .tif planes (find_pixel_duplicates)
+    (b)  same session path, different content: kept + flagged (catalog)
+    (c)  series level: LIF memory-block hash, decoded-plane hash (catalog)
+
+(i) EXCLUSION (config `exclude_paths`, `exclude_dir_names`, `exclude_match`)
+    exclude_paths      absolute paths; a directory is pruned when its path
+                       EQUALS an entry or lies BELOW it, compared on whole
+                       path components (case-insensitive on Windows, '/' and
+                       '\\' equivalent, trailing separators ignored). So
+                       '...\\_temp' prunes '...\\_temp\\x' but NOT '...\\_temp2'.
+    exclude_dir_names  directory names pruned wherever they occur (whole
+                       component, case-insensitive), e.g. ['_temp'].
+    exclude_match      'components' (default) or 'prefix' = the earlier
+                       raw string-prefix behaviour, kept only so an old run
+                       can be reproduced exactly.
+
+(ii) CONTENT DUPLICATES (config `duplicates`)
+    Pixel-bearing files of one container (pixel_files):
+        .vsi  -> the .vsi + every file in its _<stem>_/ folder (the .ets)
+        .oif  -> the .oif + every file in its '<name>.oif.files' companion
+                 folder (FluoView per-plane .tif + .pty/.roi/.lut/.bmp)
+        .lif  -> the .lif + '<stem>.lifext' when present (LAS X extension
+                 file; config duplicates.lif_include_lifext, default true)
+        other single-file formats -> the file itself
+    content key = SHA-256 over the sorted list of (path relative to the
+    container, size, SHA-256 of the file). Two containers are duplicates
+    when their keys are equal. Only containers whose total payload size
+    collides with another container are hashed (a different size cannot be
+    the same content), so the cost is proportional to the duplicated bytes.
+    Hashes are cached in <work_dir>/content_hashes.csv keyed by (path, bytes,
+    mtime_ns) and reused by later runs; `duplicates.hash_seed_manifest` (a
+    raw integrity manifest path,size,mtime_ns,sha256) pre-fills the cache.
+
+    Canonical copy of each duplicate group (the one converted):
+        1. a path listed in `duplicates.prefer` (path prefix, components) wins
+        1b. `duplicates.rank_patterns` (list of {name, regex}): the first regex
+           that matches the path ('/' separators) gives its rank; lower rank
+           wins; unmatched paths rank last (e.g. dated session folders of the
+           main source > other folders of the main source > a second copy > backups)
+        1c. a file NAME matching `duplicates.deprioritize_name_patterns` (e.g.
+           cellSens 'Process_NNN.vsi' processing outputs) loses to one that
+           does not
+        2. paths NOT matching any `duplicates.backup_patterns` regex (searched
+           on each path component) win over backup paths
+        3. shortest full path
+        4. lower source-root priority (order in `sources`), then path text
+    Every other member is classed `duplicate` and listed in duplicates.csv
+    with its canonical copy, the shared content key and the rule that chose.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+
+import pandas as pd
+
+
+# --------------------------------------------------------------------------
+# (i) exclusion
+# --------------------------------------------------------------------------
+def norm_parts(path: str) -> tuple:
+    """Path -> tuple of normalised components (absolute, case-folded on NT)."""
+    p = os.path.normcase(os.path.abspath(path))
+    p = p.replace("\\", "/")
+    return tuple(x for x in p.split("/") if x)
+
+
+def is_under(path: str, prefix: str) -> bool:
+    """True when `path` equals `prefix` or lies below it (whole components)."""
+    a, b = norm_parts(path), norm_parts(prefix)
+    return len(a) >= len(b) and a[: len(b)] == b
+
+
+def last_component(path: str) -> str:
+    """Final component of a path, with '\\' and '/' both read as separators (as in
+    norm_parts), case kept. '' for a path with no component."""
+    parts = [x for x in os.path.normpath(path).replace("\\", "/").split("/") if x]
+    return parts[-1] if parts else ""
+
+
+def make_excluder(exclude_paths=(), exclude_dir_names=(), mode: str = "components"):
+    """Return f(dir_path) -> reason string ('' = keep).
+
+    exclude_dir_names match a whole folder name, case-insensitive on every
+    platform (str.casefold), as config/lmproc/pipeline.example.yaml documents;
+    exclude_paths match whole components (norm_parts: case-folded on Windows only).
+    The reason string names the folder as found on disk."""
+    paths = [e for e in (exclude_paths or []) if e]
+    names = {n.casefold() for n in (exclude_dir_names or []) if n}
+    if mode not in ("components", "prefix"):
+        raise ValueError(f"exclude_match must be 'components' or 'prefix', not {mode!r}")
+    legacy = [os.path.normcase(os.path.abspath(e)) for e in paths]
+
+    def excluded(d: str) -> str:
+        name = last_component(d)
+        if name and name.casefold() in names:
+            return f"exclude_dir_names:{name}"
+        if mode == "prefix":
+            nd = os.path.normcase(os.path.abspath(d))
+            for e, raw in zip(legacy, paths):
+                if nd.startswith(e):
+                    return f"exclude_paths(prefix):{raw}"
+            return ""
+        for e in paths:
+            if is_under(d, e):
+                return f"exclude_paths:{e}"
+        return ""
+    return excluded
+
+
+# --------------------------------------------------------------------------
+# (ii) content duplicates
+# --------------------------------------------------------------------------
+def pixel_files(path: str, lif_include_lifext: bool = True) -> list:
+    """Files that carry the pixels of one container (see module doc)."""
+    out = [path]
+    low = path.lower()
+    if low.endswith(".vsi"):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        d = os.path.join(os.path.dirname(path), f"_{stem}_")
+        if os.path.isdir(d):
+            for dp, _, fn in os.walk(d):
+                out += [os.path.join(dp, f) for f in fn]
+    elif low.endswith(".oif"):
+        d = path + ".files"
+        if os.path.isdir(d):
+            for dp, _, fn in os.walk(d):
+                out += [os.path.join(dp, f) for f in fn]
+    elif low.endswith(".lif") and lif_include_lifext:
+        ext = os.path.splitext(path)[0] + ".lifext"
+        if os.path.isfile(ext):
+            out.append(ext)
+    return out
+
+
+def pixel_only_files(path: str) -> list:
+    """The files that hold ONLY pixel planes (no editable header), or [] when
+    the format has no such separation here:
+        .vsi -> the .ets files of _<stem>_/ (the .vsi header is rewritten by
+                cellSens when a file is re-opened/saved: thumbnails, display
+                settings, annotations - the .ets pixel planes are not)
+        .oif -> the .tif planes of '<name>.oif.files'
+    .lif pixel identity is decided per image (lmproc.catalog.lif_series_duplicates)."""
+    low = path.lower()
+    if low.endswith(".vsi"):
+        return sorted(f for f in pixel_files(path) if f.lower().endswith(".ets"))
+    if low.endswith(".oif"):
+        return sorted(f for f in pixel_files(path) if f.lower().endswith((".tif", ".tiff")))
+    return []
+
+
+def pixel_key(path: str, cache: "HashCache") -> str:
+    """SHA-256 over (name relative to the pixel folder, size, sha256) of
+    pixel_only_files(path); '' when there are none."""
+    fs = pixel_only_files(path)
+    if not fs:
+        return ""
+    name = os.path.basename(path)
+    stem = os.path.splitext(name)[0]
+    items = []
+    for f in fs:
+        rel = os.path.relpath(f, os.path.dirname(path)).replace("\\", "/")
+        if rel.startswith(f"_{stem}_/"):
+            rel = "_<stem>_/" + rel[len(stem) + 3:]
+        elif rel.lower().startswith(name.lower() + ".files/"):
+            rel = "<container>.files/" + rel[len(name) + 7:]
+        items.append(f"{rel.lower()}\t{os.path.getsize(f)}\t{cache.get(f)}")
+    return hashlib.sha256("\n".join(sorted(items)).encode()).hexdigest()
+
+
+def payload_bytes(path: str, lif_include_lifext: bool = True) -> int:
+    """Total size of pixel_files(path) (missing members count 0)."""
+    tot = 0
+    for f in pixel_files(path, lif_include_lifext):
+        try:
+            tot += os.path.getsize(f)
+        except OSError:
+            pass
+    return tot
+
+
+def file_sha256(path: str, chunk: int = 16 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(chunk), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+class HashCache:
+    """(path, bytes, mtime_ns) -> sha256, persisted as CSV (append-only).
+
+    mtime is kept as INTEGER nanoseconds (st_mtime_ns): a float st_mtime
+    cannot round-trip nanosecond timestamps. Rows of older caches that only
+    have a float 'mtime' column are ignored (those files are re-hashed).
+    `seed(csv)` adds rows of an integrity manifest (columns path, size,
+    mtime_ns, sha256; e.g. <work_dir>/pre_run_raw_manifest.csv) so files
+    hashed there are not read again; a row is only used while the file's
+    size and mtime_ns are unchanged.
+    """
+
+    def __init__(self, csv_path: str | None, seed_csv: str | None = None):
+        self.csv = csv_path
+        self.d = {}
+        self.n_seeded = 0
+        if csv_path and os.path.exists(csv_path) and os.path.getsize(csv_path) > 0:
+            t = pd.read_csv(csv_path, dtype=str)
+            if "mtime_ns" in t:
+                for r in t.itertuples():
+                    self.d[(r.path, int(r.bytes), int(r.mtime_ns))] = r.sha256
+        if seed_csv:
+            self.seed(seed_csv)
+
+    def seed(self, manifest_csv: str) -> int:
+        if not (manifest_csv and os.path.exists(manifest_csv)):
+            return 0
+        t = pd.read_csv(manifest_csv, dtype=str)
+        for r in t.itertuples():
+            self.d[(r.path, int(r.size), int(r.mtime_ns))] = r.sha256
+        self.n_seeded += len(t)
+        return len(t)
+
+    def get(self, path: str) -> str:
+        st = os.stat(path)
+        k = (path, int(st.st_size), int(st.st_mtime_ns))
+        if k not in self.d:
+            self.d[k] = file_sha256(path)
+            if self.csv:
+                pd.DataFrame([dict(path=k[0], bytes=k[1], mtime_ns=str(k[2]), sha256=self.d[k])]).to_csv(
+                    self.csv, mode="a", header=not os.path.exists(self.csv), index=False)
+        return self.d[k]
+
+
+def content_key(path: str, cache: HashCache, lif_include_lifext: bool = True) -> str:
+    """SHA-256 over (relative name, size, sha256) of every pixel-bearing file.
+    The container's own name is replaced by '<container>', the cellSens
+    pixel folder _<stem>_ by '_<stem>_', the FluoView companion folder
+    '<name>.oif.files' by '<container>.files' and the LAS X '<stem>.lifext'
+    by '<container>ext', so a renamed copy with identical bytes is still
+    recognised as the same content."""
+    base = os.path.dirname(path)
+    name = os.path.basename(path)
+    stem = os.path.splitext(name)[0]
+    items = []
+    for f in pixel_files(path, lif_include_lifext):
+        rel = os.path.relpath(f, base).replace("\\", "/")
+        if f == path:
+            rel = "<container>"
+        elif rel.startswith(f"_{stem}_/"):
+            rel = "_<stem>_/" + rel[len(stem) + 3:]
+        elif rel.lower().startswith(name.lower() + ".files/"):
+            rel = "<container>.files/" + rel[len(name) + 7:]
+        elif rel.lower() == (stem + ".lifext").lower():
+            rel = "<container>ext"
+        items.append(f"{rel.lower()}\t{os.path.getsize(f)}\t{cache.get(f)}")
+    return hashlib.sha256("\n".join(sorted(items)).encode()).hexdigest()
+
+
+def rank_of(path: str, rank_patterns: list) -> tuple:
+    """(rank, name) of the first duplicates.rank_patterns entry matching the
+    path (separators normalised to '/'); (len(patterns), '') when none."""
+    p = path.replace("\\", "/")
+    for i, rp in enumerate(rank_patterns or []):
+        rx = rp["regex"] if isinstance(rp, dict) else rp
+        if re.search(rx, p):
+            return i, (rp.get("name", rx) if isinstance(rp, dict) else rx)
+    return len(rank_patterns or []), ""
+
+
+def canonical_order(paths_prio: list, dcfg: dict) -> list:
+    """Sort [(path, root_priority)] so that element 0 is the canonical copy.
+    Returns [(path, rule_text)] in that order; rule_text names the FIRST
+    criterion that separates the canonical copy from the runner-up."""
+    prefer = [p for p in (dcfg.get("prefer") or []) if p]
+    pats = [re.compile(x) for x in (dcfg.get("backup_patterns") or [])]
+    ranks = dcfg.get("rank_patterns") or []
+
+    def is_backup(p):
+        return any(any(rx.search(c) for rx in pats) for c in re.split(r"[\\/]", p))
+
+    depri = [re.compile(x) for x in (dcfg.get("deprioritize_name_patterns") or [])]
+
+    def key(pp):
+        p, prio = pp
+        pref = 0 if any(is_under(p, x) for x in prefer) else 1
+        low = 1 if any(rx.search(os.path.basename(p)) for rx in depri) else 0
+        return (pref, rank_of(p, ranks)[0], low, 1 if is_backup(p) else 0, len(p), prio, p.lower())
+    ordered = sorted(paths_prio, key=key)
+    names = ["duplicates.prefer", "rank", "deprioritize_name_patterns (processing-output name)",
+             "non-backup path preferred", "shortest path", "source-root order", "path text"]
+    k0 = key(ordered[0])
+
+    def why(pp):                      # first criterion separating canonical from pp
+        k = key(pp)
+        for i, nm_ in enumerate(names):
+            if k0[i] != k[i]:
+                if nm_ == "rank":
+                    return (f"rank_patterns: '{rank_of(ordered[0][0], ranks)[1]}' over "
+                            f"'{rank_of(pp[0], ranks)[1] or 'unranked'}'")
+                return nm_
+        return "identical sort key"
+    # element 0 carries the rule that beat the runner-up; others their own
+    out = [(ordered[0][0], why(ordered[1]) if len(ordered) > 1 else "single copy")]
+    return out + [(p, why((p, prio))) for p, prio in ordered[1:]]
+
+
+def find_content_duplicates(df: pd.DataFrame, classes: set, dcfg: dict, cache_csv: str | None,
+                            log=print) -> pd.DataFrame:
+    """
+    df: catalog_files frame (needs path, payload_bytes, root_priority,
+    file_class). Returns rows {path, canonical, content_sha256,
+    payload_bytes, rule} for every NON-canonical member of a group.
+    """
+    if not dcfg.get("by_content", True):
+        return pd.DataFrame(columns=["path", "canonical", "content_sha256", "payload_bytes", "rule"])
+    cand = df[df.file_class.isin(classes) & (df.payload_bytes > 0)]
+    sizes = cand.payload_bytes.value_counts()
+    coll = cand[cand.payload_bytes.isin(sizes[sizes > 1].index)]
+    cache = HashCache(cache_csv, dcfg.get("hash_seed_manifest"))
+    if cache.n_seeded:
+        log(f"  content dedupe: {cache.n_seeded} file hashes seeded from {dcfg.get('hash_seed_manifest')}")
+    log(f"  content dedupe: {len(coll)} of {len(cand)} containers share a payload size -> hashing")
+    keys = {}
+    for r in coll.itertuples():
+        try:
+            keys[r.path] = content_key(r.path, cache, dcfg.get("lif_include_lifext", True))
+        except OSError as e:                     # unreadable member file: cannot prove identity
+            log(f"  content dedupe: cannot hash {r.path}: {e!r}"[:300])
+    rows = []
+    tmp = coll[coll.path.isin(keys)].assign(key=lambda x: x.path.map(keys))
+    for k, g in tmp.groupby("key"):
+        if len(g) < 2:
+            continue
+        order = canonical_order(list(zip(g.path, g.root_priority)), dcfg)
+        canon = order[0][0]
+        for p, rule in order[1:]:
+            rows.append(dict(path=p, canonical=canon, content_sha256=k,
+                             payload_bytes=int(g.payload_bytes.iloc[0]), rule=rule))
+    return pd.DataFrame(rows, columns=["path", "canonical", "content_sha256", "payload_bytes", "rule"])
+
+
+def find_pixel_duplicates(df: pd.DataFrame, classes: set, dcfg: dict, cache_csv: str | None,
+                          log=print) -> pd.DataFrame:
+    """
+    Second pass (after find_content_duplicates, on the containers still in
+    `classes`): containers whose PIXEL-ONLY files (pixel_only_files) are
+    byte-identical although the header differs (e.g. a .vsi re-saved by
+    cellSens). Same output columns + 'header_sha256' of both headers is not
+    needed: the header difference is stated in `rule`. Canonical copy by
+    canonical_order (same rules as content duplicates).
+    """
+    cols = ["path", "canonical", "pixel_sha256", "payload_bytes", "rule"]
+    if not dcfg.get("by_pixels", True):
+        return pd.DataFrame(columns=cols)
+    cand = df[df.file_class.isin(classes) & df.ext.isin([".vsi", ".oif"])]
+    sizes = {}
+    for r in cand.itertuples():
+        fs = pixel_only_files(r.path)
+        if fs:
+            sizes[r.path] = sum(os.path.getsize(f) for f in fs)
+    ser = pd.Series(sizes, dtype="int64")
+    vc = ser.value_counts()
+    coll = ser[ser.isin(vc[vc > 1].index)]
+    cache = HashCache(cache_csv, dcfg.get("hash_seed_manifest"))
+    log(f"  pixel dedupe: {len(coll)} of {len(ser)} containers share a pixel-file size -> hashing")
+    keys = {}
+    for p in coll.index:
+        try:
+            keys[p] = pixel_key(p, cache)
+        except OSError as e:
+            log(f"  pixel dedupe: cannot hash {p}: {e!r}"[:300])
+    prio = dict(zip(df.path, df.root_priority))
+    rows = []
+    by_key = {}
+    for p, k in keys.items():
+        if k:
+            by_key.setdefault(k, []).append(p)
+    for k, ps in by_key.items():
+        if len(ps) < 2:
+            continue
+        order = canonical_order([(p, prio.get(p, 0)) for p in ps], dcfg)
+        canon = order[0][0]
+        for p, rule in order[1:]:
+            rows.append(dict(path=p, canonical=canon, pixel_sha256=k, payload_bytes=int(sizes[p]),
+                             rule=rule + "; pixel files identical, header file differs"))
+    return pd.DataFrame(rows, columns=cols)

@@ -1,0 +1,416 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+tests/emproc/vem/test_macro.py -- tests of the Dragonfly export macro OUTSIDE Dragonfly, and of the
+export / compare steps that share its file layout.
+
+What these tests show
+    * the plain-Python half of the macro (TIFF writer, manifest) writes arrays that are read
+      back voxel-identical, with the voxel size recoverable from the file;
+    * the step `session_read` exports in the macro's layout and the step `export_compare`
+      finds that export identical, and names a deliberately flipped file as flipped;
+    * the macro's own control flow runs against a STAND-IN object model that offers the method
+      names the macro calls, including the fallback route, the filters and the exec() entry
+      point.
+What they do NOT show
+    What Dragonfly's real methods return. The stand-in was written from the same method list as
+    the macro, so it cannot reveal a wrong method name or a wrong axis order in Dragonfly. (The
+    macro has been run inside Dragonfly 2027.1.0.2243 once; see macros/emproc/README.md.)
+
+How to run (repository root)
+    python -m unittest discover -s tests/emproc/vem -v
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import tifffile
+
+ROOT = Path(__file__).resolve().parents[3]
+for _p in (str(ROOT), str(Path(__file__).resolve().parent)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import synth  # noqa: E402
+from emproc.vem import cli  # noqa: E402
+
+MACRO = ROOT / "macros" / "emproc" / "dragonfly_export_session.py"
+
+
+def load_macro():
+    """Import the macro file as a module (its export does not start on import)."""
+    spec = importlib.util.spec_from_file_location("dragonfly_export_session_under_test", MACRO)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_cli(args) -> tuple[int, str]:
+    """Run the command line in this process; return (exit code, captured console text)."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        code = cli.main(args)
+    return code, buf.getvalue()
+
+
+# ---------------------------------------------------------------------------- stand-in object model
+class _Grid:
+    """Methods the macro calls on every object (names as in the macro header)."""
+
+    def __init__(self, title, class_name, array, spacing=(5e-9, 5e-9, 6e-9), representable=True, nt=1):
+        self.title, self.class_name, self.array = title, class_name, np.asarray(array)
+        self.spacing, self.representable, self.nt = spacing, representable, nt
+
+    def getTitle(self):
+        return self.title
+
+    def getGUID(self):
+        return synth.guid_of(self.title) + self.class_name
+
+    def getClassName(self):
+        return self.class_name
+
+    def getIsRepresentable(self):
+        return self.representable
+
+    def getXSize(self):
+        return self.array.shape[2]
+
+    def getYSize(self):
+        return self.array.shape[1]
+
+    def getZSize(self):
+        return self.array.shape[0]
+
+    def getTSize(self):
+        return self.nt
+
+    def getXSpacing(self):
+        return self.spacing[0]
+
+    def getYSpacing(self):
+        return self.spacing[1]
+
+    def getZSpacing(self):
+        return self.spacing[2]
+
+
+class _Channel(_Grid):
+    """Stand-in for an image channel (also used as the temporary channel of the fallback route)."""
+
+    deleted = 0
+
+    def getNDArray(self, timestep):
+        return self.array
+
+    def getDataType(self):
+        return 0
+
+    def getTypeDescription(self):
+        return "unsigned 8-bit"
+
+    def getSlope(self):
+        return 1.0
+
+    def getOffset(self):
+        return 0.0
+
+    def deleteObject(self):
+        _Channel.deleted += 1
+
+
+class _ROI(_Grid):
+    """Stand-in for a ROI; with direct=False its getAsNDArray fails, forcing the fallback route."""
+
+    def __init__(self, *args, direct=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.direct = direct                     # False: getAsNDArray fails, forcing the fallback route
+
+    def getAsNDArray(self, timestep):
+        if not self.direct:
+            raise RuntimeError("stand-in: getAsNDArray not available")
+        return self.array
+
+    def getAsChannel(self, grid, progress):
+        return _Channel("temporary", "CxvChannel", self.array.astype(np.uint8))
+
+    def getTotalVoxelCount(self):
+        return int(np.count_nonzero(self.array))
+
+    def getLabel(self):
+        return 1
+
+
+class _MultiROI(_ROI):
+    """Stand-in for a multi-ROI with label names and sizes."""
+
+    def __init__(self, *args, names=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.names = names or {}
+
+    def getLabelCount(self):
+        return len(self.names)
+
+    def getLabelName(self, label):
+        return self.names.get(label, "")
+
+    def getLabelSize(self, label):
+        return int(np.count_nonzero(self.array == label))
+
+
+def install_stand_in(scene) -> list:
+    """Put a stand-in `ORSModel.ors` into sys.modules; return the objects it serves."""
+    objects = [
+        _Channel("image 1", "CxvChannel", scene["image"]),
+        _ROI("class_b ROI", "CxvVolume_ROI", scene["class_b"].astype(np.uint8)),
+        _ROI("object 2", "CxvVolume_ROI", scene["object2"].astype(np.uint8), direct=False),
+        _ROI(scene["undo_title"], "CxvVolume_ROI", scene["undo1"].astype(np.uint8), representable=False),
+        _MultiROI("labels 1", "CxvLabeledMultiROI", scene["labels"], names=scene["names"]),
+        _MultiROI("series", "CxvLabeledMultiROI", scene["labels"], names=scene["names"], nt=2),
+    ]
+
+    def serving(cls):
+        return type(cls.__name__, (), {"getAllInstances": classmethod(
+            lambda _c: [o for o in objects if type(o) is cls])})
+
+    ors = types.SimpleNamespace(Channel=serving(_Channel), ROI=serving(_ROI), MultiROI=serving(_MultiROI))
+    module = types.ModuleType("ORSModel")
+    module.ors = ors
+    sys.modules["ORSModel"] = module
+    return objects
+
+
+class MacroStandInTests(unittest.TestCase):
+    """Section 3 of the macro against the stand-in object model."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name) / "export"
+        self.scene = synth.synthetic_scene()
+        self.scene["undo_title"] = "undoROI" + synth.guid_of("object 1") + "CxvVolume_ROI"
+        install_stand_in(self.scene)
+        _Channel.deleted = 0
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(sys.modules.pop, "ORSModel", None)
+
+    def _run(self, **settings):
+        mod = load_macro()
+        mod.OUTPUT_DIR = str(self.out)
+        for key, value in settings.items():
+            setattr(mod, key, value)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = mod.run()
+        return mod, {r["title"]: r for r in rows}
+
+    def test_importing_the_macro_does_not_export(self):
+        load_macro()
+        self.assertFalse(self.out.exists())
+
+    def test_export_all_objects(self):
+        mod, rows = self._run()
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(rows["series"]["status"], "skipped (time series, not handled)")
+        exported = {t: r for t, r in rows.items() if r["status"] == "exported"}
+        self.assertEqual(len(exported), 5)
+        # voxel-count self-check against the (stand-in) object model
+        for title in ("class_b ROI", "object 2", self.scene["undo_title"], "labels 1"):
+            self.assertIs(rows[title]["counts_match"], True, title)
+        # fallback route: taken only where getAsNDArray fails; the temporary channel is deleted
+        self.assertEqual(rows["class_b ROI"]["array_route"], "getAsNDArray")
+        self.assertEqual(rows["object 2"]["array_route"], "getAsChannel+getNDArray")
+        self.assertEqual(_Channel.deleted, 1)
+        # files hold exactly the arrays, axis order (z, y, x)
+        truth = {"image 1": self.scene["image"], "class_b ROI": self.scene["class_b"].astype(np.uint8),
+                 "object 2": self.scene["object2"].astype(np.uint8), "labels 1": self.scene["labels"]}
+        for title, array in truth.items():
+            back = tifffile.imread(self.out / rows[title]["output_file"])
+            self.assertEqual(back.dtype, array.dtype, title)
+            self.assertTrue(np.array_equal(back, array), title)
+        # geometry is recoverable from the file itself
+        with tifffile.TiffFile(self.out / rows["image 1"]["output_file"]) as tif:
+            meta = json.loads(tif.pages[0].description)
+        self.assertEqual(meta["axes"], "ZYX")
+        self.assertEqual((meta["spacing_x"], meta["spacing_y"], meta["spacing_z"]), (5e-9, 5e-9, 6e-9))
+        self.assertEqual(meta["shape"], list(self.scene["image"].shape))
+        # manifest and log
+        manifest = pd.read_csv(self.out / mod.MANIFEST_NAME, dtype=str).fillna("")
+        self.assertEqual(list(manifest.columns), mod.MANIFEST_COLUMNS)
+        self.assertEqual(len(manifest), 6)
+        self.assertEqual(json.loads(manifest.set_index("title").loc["labels 1", "label_names"]),
+                         {str(k): v for k, v in self.scene["names"].items()})
+        log = (self.out / mod.LOG_NAME).read_text(encoding="utf-8")
+        self.assertIn("getAsNDArray(0) failed, trying getAsChannel", log)
+        self.assertIn("export finished: 5 exported, 0 error(s), 0 voxel-count mismatch(es)", log)
+
+    def test_filters_and_rerun(self):
+        _mod, rows = self._run(SKIP_TITLE_PREFIXES=("undoROI",), EXPORT_CHANNELS=False, TITLE_MUST_CONTAIN=("ROI", "labels"))
+        self.assertNotIn("image 1", rows)
+        self.assertEqual(rows[self.scene["undo_title"]]["status"], "skipped (title prefix)")
+        self.assertEqual(rows["object 2"]["status"], "skipped (title filter)")
+        self.assertEqual(rows["class_b ROI"]["status"], "exported")
+        _mod, rows = self._run(INCLUDE_NON_REPRESENTABLE=False)
+        self.assertEqual(rows[self.scene["undo_title"]]["status"], "skipped (not representable)")
+        self.assertEqual(rows["class_b ROI"]["status"], "skipped (file exists)")      # safe to re-run
+        self.assertEqual(rows["image 1"]["status"], "exported")
+
+    def test_error_is_recorded_not_fatal(self):
+        bad = _ROI("bad shape", "CxvVolume_ROI", np.zeros((2, 3, 4), np.uint8))
+        bad.getXSize = lambda: 99                         # the array is then not (nz, ny, nx)
+        sys.modules["ORSModel"].ors.ROI = type("ROI", (), {"getAllInstances": classmethod(lambda _c: [bad])})
+        _mod, rows = self._run(EXPORT_CHANNELS=False, EXPORT_MULTIROIS=False)
+        self.assertEqual(rows["bad shape"]["status"], "ERROR")
+        self.assertIn("is not (nz, ny, nx)", rows["bad shape"]["error"])
+
+    def test_exec_entry_point(self):
+        """The one-line console command of the README: exec(source, {"__name__": "__main__"})."""
+        source = MACRO.read_text(encoding="utf-8")
+        self.assertIn('OUTPUT_DIR = r""', source)
+        source = source.replace('OUTPUT_DIR = r""', f"OUTPUT_DIR = {str(self.out)!r}", 1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(source, str(MACRO), "exec"), {"__name__": "__main__"})
+        manifest = pd.read_csv(self.out / "export_manifest.csv", dtype=str).fillna("")
+        self.assertEqual(int((manifest.status == "exported").sum()), 5)
+
+
+class ReaderExportTests(unittest.TestCase):
+    """The reader's export (macro layout) and the comparison step, on the synthetic session."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        base = Path(cls.tmp.name)
+        cls.dataset = synth.write_dataset(base)
+        cls.work = base / "work"
+        cls.export = cls.work / "session_read" / "export_synthetic"      # written by session_read, under work_dir
+        cls.config = synth.write_config(cls.dataset, cls.work, base / "config.yaml", export=True)
+        cls.code, cls.console = run_cli(["--config", str(cls.config), "--steps", "session-read,export-compare"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_export_then_compare_is_identical(self):
+        self.assertEqual(self.code, 0, self.console)
+        table = pd.read_csv(self.work / "export_compare" / "reader_vs_export_dragonfly_export.csv")
+        self.assertEqual(sorted(table.title), ["class_b ROI", "frame 1", "image 1", "labels 1"])
+        self.assertTrue(table.identical.all())
+        self.assertTrue((table.result == "identical").all())
+        self.assertTrue((table.matched_by == "guid").all())
+        self.assertTrue((table.voxels_different == 0).all())
+
+    def test_exported_files_hold_the_known_arrays(self):
+        scene = self.dataset["session"]
+        manifest = pd.read_csv(self.export / "export_manifest.csv", dtype=str).fillna("").set_index("title")
+        truth = {"image 1": scene["image"], "class_b ROI": scene["class_b"].astype(np.uint8), "labels 1": scene["labels"],
+                 "frame 1": scene["frame"]}
+        for title, array in truth.items():
+            back = tifffile.imread(self.export / manifest.loc[title, "output_file"]).reshape(array.shape)
+            self.assertTrue(np.array_equal(back, array), title)
+        self.assertEqual(json.loads(manifest.loc["labels 1", "label_names"]), {str(k): v for k, v in scene["names"].items()})
+        self.assertAlmostEqual(float(manifest.loc["image 1", "spacing_z"]), 6e-9, delta=1e-18)
+
+    def test_flipped_export_is_found_and_named(self):
+        base = Path(self.tmp.name)
+        flipped = base / "export_flipped"
+        flipped.mkdir()
+        for f in self.export.iterdir():
+            (flipped / f.name).write_bytes(f.read_bytes())
+        manifest = pd.read_csv(flipped / "export_manifest.csv", dtype=str).fillna("").set_index("title")
+        name = manifest.loc["labels 1", "output_file"]
+        tifffile.imwrite(flipped / name, np.flip(tifffile.imread(flipped / name), axis=0))
+        work = base / "work_flipped"
+        cfg = synth.config_dict(self.dataset, work)
+        cfg["export_compare"].update(export_dir=str(flipped), tag="flipped")
+        config = base / "config_flipped.yaml"
+        config.write_text(synth.yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        code, console = run_cli(["--config", str(config), "--steps", "export-compare"])
+        self.assertEqual(code, 1, console)
+        table = pd.read_csv(work / "export_compare" / "reader_vs_export_flipped.csv").set_index("title")
+        self.assertEqual(table.loc["labels 1", "diagnosis"], "flip z")
+        self.assertEqual(table.loc["labels 1", "result"], "different")
+        self.assertFalse(table.loc["labels 1", "identical"])
+        self.assertTrue(table.loc["image 1", "identical"])
+        # the object that differs is named on the console, not only in the table
+        self.assertIn("NOT IDENTICAL  multiroi  'labels 1'", console)
+        self.assertIn("summary: export-compare FAILED", console)
+
+    def _export_with_extra_row(self, name: str, **row) -> Path:
+        """Copy of the export with one more 'exported' manifest row that matches nothing in the session."""
+        base = Path(self.tmp.name)
+        folder = base / name
+        folder.mkdir()
+        for f in self.export.iterdir():
+            (folder / f.name).write_bytes(f.read_bytes())
+        manifest = pd.read_csv(folder / "export_manifest.csv", dtype=str).fillna("")
+        extra = manifest[manifest.title == "image 1"].iloc[0].copy()
+        for k, v in dict(dict(title="volume_roi_channel labels 1", guid="F" * 32, index="99"), **row).items():
+            extra[k] = v
+        manifest = pd.concat([manifest, extra.to_frame().T], ignore_index=True)
+        manifest.to_csv(folder / "export_manifest.csv", index=False)
+        return folder
+
+    def _compare(self, folder: Path, tag: str):
+        base = Path(self.tmp.name)
+        work = base / f"work_{tag}"
+        cfg = synth.config_dict(self.dataset, work)
+        cfg["export_compare"].update(export_dir=str(folder), tag=tag)
+        config = base / f"config_{tag}.yaml"
+        config.write_text(synth.yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        code, console = run_cli(["--config", str(config), "--steps", "export-compare"])
+        table = pd.read_csv(work / "export_compare" / f"reader_vs_export_{tag}.csv").set_index("title")
+        return code, console, table
+
+    def test_runtime_only_object_does_not_fail_a_correct_reader(self):
+        """An object Dragonfly creates at load time (not representable, not in the session file) is listed
+        as runtime-only and not compared; the stored objects still decide the result."""
+        folder = self._export_with_extra_row("export_runtime_only", is_representable="False")
+        code, console, table = self._compare(folder, "runtime_only")
+        self.assertEqual(code, 0, console)
+        self.assertEqual(table.loc["volume_roi_channel labels 1", "result"], "runtime-only (not compared)")
+        self.assertIn("not stored in the session file", table.loc["volume_roi_channel labels 1", "diagnosis"])
+        self.assertEqual(sorted(table.index[table.result == "identical"]), ["class_b ROI", "frame 1", "image 1", "labels 1"])
+        self.assertIn("runtime-only, not compared: 1", console)
+        self.assertIn("summary: export-compare ok", console)
+
+    def test_unmatched_representable_object_still_fails(self):
+        folder = self._export_with_extra_row("export_unmatched", is_representable="True")
+        code, console, table = self._compare(folder, "unmatched")
+        self.assertEqual(code, 1, console)
+        self.assertEqual(table.loc["volume_roi_channel labels 1", "result"], "not matched")
+        self.assertIn("NOT IDENTICAL  channel  'volume_roi_channel labels 1'", console)
+        self.assertIn("summary: export-compare FAILED", console)
+
+    def test_only_runtime_objects_means_not_verified(self):
+        folder = self._export_with_extra_row("export_only_runtime", is_representable="False")
+        manifest = pd.read_csv(folder / "export_manifest.csv", dtype=str).fillna("")
+        manifest.loc[manifest.title != "volume_roi_channel labels 1", "status"] = "skipped (title filter)"
+        manifest.to_csv(folder / "export_manifest.csv", index=False)
+        code, console, table = self._compare(folder, "only_runtime")
+        self.assertEqual(code, 1, console)
+        self.assertEqual(table.result.tolist(), ["runtime-only (not compared)"])
+        self.assertIn("summary: export-compare NOT VERIFIED", console)
+
+    def test_no_manifest_means_nothing_compared_and_not_verified(self):
+        """A check that compared nothing is never reported as a success (behaviour changed in 1.0.0)."""
+        base = Path(self.tmp.name)
+        config = synth.write_config(self.dataset, base / "work_none", base / "config_none.yaml")
+        code, console = run_cli(["--config", str(config), "--steps", "export-compare"])
+        self.assertEqual(code, 1, console)
+        self.assertIn("NOTHING COMPARED", console)
+        self.assertIn("--- step export-compare: NOT VERIFIED", console)
+        self.assertIn("summary: export-compare NOT VERIFIED", console)
+        self.assertNotIn("export-compare ok", console)
+        self.assertFalse((base / "work_none" / "export_compare").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,158 @@
+# lmproc.qc: methods
+
+Second-level quality control of an archive processed by `lmproc` (catalogue, OME-TIFF, per-image `analysis/`
+tables). For every catalogue item it answers three questions:
+
+1. Does the channel that should carry the stain or fluorescent protein hold more signal than the reference images
+   (negative controls, untreated or unstained tissue) acquired for comparison?
+2. For FLIM acquisitions: is the fitted lifetime different from the autofluorescence baseline, and is it consistent
+   with a published lifetime of the expected fluorophore?
+3. Per sampling date, instrument family and treatment: what do the images look like on average, and how do the images
+   with evidence compare with the reference autofluorescence?
+
+A flag is a screening statement about one image against its references. "No evidence" does not mean that a
+treatment failed (section 10). Where this overview and a module header disagree, the module is authoritative.
+Input tables: [INPUT_SCHEMA.md](INPUT_SCHEMA.md). Configuration: `config/lmproc/qc/qc.example.yaml`.
+
+## 1. Unit of analysis
+
+The unit is one independent raw acquisition. Three kinds of catalogue rows are not independent and never enter a
+count, a threshold or an average: derived images (vendor maximum projections, deconvolved copies) whose parent is in
+the catalogue (they inherit the flag of the parent); acquisitions whose pixel data are identical to an earlier item
+(section 7); rows without a converted image or without a fluorescence channel (not evaluable). Images of one session
+are fields of view of the same material on the same day: technical observations, not biological replicates; no test
+of significance is computed across them.
+
+## 2. Treatment, expected channel and references (input table 04, built by the study)
+
+Each item carries its treatment, the expected channel (the channel of the emission class of its fluorophore, with
+`secondary_channels` in which the same fluorophore also emits), a reference tier (A, B, C, A-, B-, C-, D, none;
+see INPUT_SCHEMA.md) and the reference items it is compared with. Positive controls are evaluated like treated images
+and are never used as references. `consolidate` additionally records whether any reference actually used was
+acquired with the same set of excitation lines (`reference_excitation_match`); where none is, "not above control" is
+uninformative.
+
+## 3. Intensity flag (intensity-metrics, intensity-flags, intensity-report)
+
+* **Metrics.** Every pixel of every plane of every channel is read; percentiles come from exact integer histograms.
+  One tissue mask per image from the sum of all fluorescence channels (Otsu threshold on log(1 + S) after Gaussian
+  smoothing, sigma = 1 pixel), so treated and reference images and all channels use the same rule.
+* **Background.** The lmproc background (1st percentile of the maximum projection; 0 for photon-counting detectors)
+  for projections and single planes; the 1st percentile of all voxels for all-voxel statistics of stacks and time
+  series (`*_popbg_*` columns).
+* **Like with like.** Planes with planes, stacks with stacks (as projections), projections with the projections of
+  reference stacks, deconvolved data only with deconvolved references.
+* **Criteria.** c1: in-mask mean of the expected channel above the maximum of the reference images. c2: fraction of
+  mask pixels above the 99.9th percentile of the pooled reference pixels larger than in any single reference image.
+  c3: ratio of the expected channel to every other evaluable fluorescence channel above the ratio in every reference.
+* **Decision.** "above control" = c1 and c2 and c3 with matched settings. "candidate" = c3 met but absolute evidence
+  absent, not permitted by the tier, or met only on exposure-normalised signal. "not above control" = c3 evaluated and
+  not met (also when c1 and c2 are met; such images are "borderline"). "not assessable" with a stated reason otherwise.
+* **Thresholds are control maxima.** With fewer than three references the bound is labelled as a maximum of n images,
+  not a statistical limit. No distributional limit is claimed for any n.
+* **Checks.** Leave-one-out evaluation of every reference against the other references of its group (false-flag rate
+  on tissue without label), evaluation of positive controls, and re-evaluation under alternative definitions
+  (`stability`). Full definitions: `INTENSITY_METHODS.md`, written by intensity-report into `<qc>/intensity`.
+* **Verification.** intensity-metrics compares every raw statistic it recomputes with lmproc's
+  `__intensity_stats.csv`. A mismatch, a row that cannot be compared, or an item of which nothing was compared makes
+  it end with exit code 1, and intensity-report stops on the same conditions (hard checks `verification_n_mismatch`,
+  `verification_rows_not_compared`, `verification_n_items_compared`). consolidate, review-select, avg-thumbnails and
+  avg-build refuse intensity tables whose `qa_checks.json` lists a failed hard check. The per-item cache is reused
+  only while the OME-TIFF and the lmproc statistics file are unchanged (path, size, modification time).
+
+## 4. Lifetime flag (flim-flags)
+
+* **Pulse-resolved re-fit.** The whole-image decay histograms stored by lmproc are re-fitted per detection band and
+  per excitation pulse (80 MHz source, 12.5 ns period; acquisitions with two interleaved lines contain two pulses per
+  period). Each pulse gives a model phasor (g, s) and an intensity-weighted mean lifetime. Values from fewer than
+  10,000 photons, from a component at a fit bound, or from a minor pulse (photon share below 10 %) are excluded or
+  compared only with the identical configuration. A channel without a recorded excitation line (table 03 `excitation`
+  missing, empty, or not a JSON list of `{"nm": ...}`, or no row of table 03 for the detector) is not assessable: its
+  pulses are not attributed to a laser line. Per-pixel phasor maps that cannot be read are reported (`ph_px_error`)
+  and make flim-flags end with exit code 1.
+* **Baseline.** Reference acquisitions grouped by detection band, excitation line and objective. Order of choice:
+  same date and excitation configuration; same date, other configuration of the same line if the configurations agree;
+  other dates pooled only if the dates agree (permutation tests on phasor and lifetime: exact up to 50,000 splits, otherwise 20,000 seeded Monte Carlo draws); otherwise every
+  date-specific baseline separately, and a value counts as shifted only if it lies outside every one. Groups with
+  fewer than three usable reference acquisitions are never used.
+* **Shift.** "Shifted beyond baseline dispersion" = the phasor lies outside the 95 % prediction region of the
+  baseline (Mahalanobis distance with the small-n Hotelling correction); the lifetime z-score is reported beside it.
+  A leave-one-out test of the references gives the empirical rate at which unlabelled tissue is called shifted.
+* **Fluorophore consistency.** A shifted value is tested for a shift toward the published lifetime of the expected
+  fluorophore (`lmproc/qc/references/reference_lifetimes.csv`, rules `flim.reference_rules`). Where no published value
+  exists the test is not run, or is run against a substitute that is labelled low-confidence.
+* **Flags.** "lifetime consistent with fluorophore", "lifetime shifted, not toward fluorophore" (or the substitute
+  wording), "not distinguishable from autofluorescence", "not assessable" with the reason. Cross-date comparisons are
+  marked in `comparison_strength`; a flag that changes under the alternative settings (`sensitivity`) is provisional.
+* **Instrument.** Written for the Leica Stellaris 8 DIVE (HyD NDD 1-3, fixed 1045-nm line and tunable line).
+
+## 5. Blinded visual review (review-select, review-sheets)
+
+Each selected image receives a random code. Round-1 sheets show the expected channel auto-scaled, the same channel on
+the control scale (white = twice the pooled reference 99.9th percentile) and a merge; round 2 shows the channel and the
+merge. No item number, treatment, flag or date is printed; references are mixed in and show their green channel (else
+red, else the first fluorescence channel). Rubric: S clear structured signal; S? possible signal; A
+autofluorescence-like; N none; U unassessable; a one-line note with every score. Only S counts as visual evidence.
+Selection rules and seeds: module header of `lmproc/qc/review_select.py`. The scorer must not open the UNBLINDED key
+before the scores are saved. The number of scorers and who they are must be reported with the results.
+
+## 6. Consolidation and evidence classes (consolidate)
+
+`treatment_flags.csv` has one row per catalogue item. Evidence classes are descriptive and defined after unblinding:
+intensity and visual evidence (score S and an intensity flag "above control" / "candidate", or c1 and c2 met without
+c3); visual evidence only (S without those); intensity flag only (flag without S); not assessable; no evidence of
+signal above autofluorescence (everything else). The pre-specified intensity flag stays the primary column.
+
+## 7. Duplicate acquisitions (dup-hash, dup-apply)
+
+dup-hash computes the SHA-1 of the pixel array (with shape and data type) of every OME-TIFF and lists sets of identical
+images. An item whose OME-TIFF is named in table 01 but is missing or unreadable has no hash and is absent from
+duplicate detection; dup-hash lists such items and ends with exit code 1. The study decides per set which member is kept (duplicates/duplicate_sets.csv); dup-apply marks every other
+member as a copy of the kept one and removes it from every reference list, always starting from the untouched table
+04, so it can be repeated.
+
+## 8. Averaged analysis per group (avg-thumbnails, avg-build)
+
+One PDF and one CSV per sampling date x instrument family x treatment, and per reference class: cover, representative
+images with calibrated scale bars, signal in the expected channel against the references (absolute only for tiers A, B,
+C), emission and Z profiles, lifetimes (FLIM only), images with evidence by class, item table. Only independent
+acquisitions are averaged; references are exactly the images the intensity flags used; the centre of a group is the
+median with the range, and a bootstrap interval over images (4000 resamples, percentile 2.5 to 97.5) is given for means
+and ratios of medians (suppressed when the reference median is close to zero). Random numbers are seeded per group
+(`averages.seed` plus a CRC-32 of the group name). `verify_against_flags()` stops the step if a plotted value differs
+from the value the flag was computed from; a geometric layout check is recorded per page.
+
+## 9. Cross-date summary (avg-summary)
+
+`treatment_flag_summary.pdf`: answer and limits, workflow model, evidence by organism and treatment, by sampling date,
+example images, per-image fold over the image's own reference maximum, lifetime references and FLIM flags, open items,
+index of the group documents; every number is computed from the tables at run time.
+
+## 10. Limits that travel with every result
+
+* "No evidence" is not evidence of absence: expression below autofluorescence, a reference set of one or two images,
+  references from another date, or references taken with other excitation lines all lead to "no evidence".
+* The sensitivity of the intensity rule is established only by positive controls acquired with the same settings and
+  excitation lines as the references.
+* The leave-one-out specificity applies to tissue without label under the same settings; it is not a false-discovery
+  rate for treated images.
+* Tier C and D comparisons cross sampling dates: material age, tissue and day-to-day instrument state are confounded
+  with treatment.
+* Lifetime flags rest on whole-image decays; a lifetime match is supporting evidence only.
+
+## 11. Parameters
+
+| parameter | value | where |
+|---|---|---|
+| tissue-mask smoothing | Gaussian, sigma = 1 pixel; Otsu on log(1 + S), 256 bins | `intensity_metrics.py` |
+| background percentile | 1st percentile (0 for photon counting) | `intensity_metrics.py` |
+| pixel-level threshold | 99.9th percentile of pooled reference mask pixels | `intensity_flags.py` |
+| reference excluded as saturated | at least 0.1 % of analysed pixels saturated in the matched channel | `intensity_flags.py` |
+| laser repetition period (FLIM) | 12.5 ns (80 MHz), `flim.rep_rate_mhz` | `lifetime.py` |
+| review sample seeds | `review.seed_round1`, `review.seed_round2` (required) | `review_select.py` |
+| group seed | `averages.seed` + CRC-32 of the group name (required) | `averages_build.py` |
+| permutation Monte Carlo seed | `flim.rng_seed` (required) | `lifetime.py` |
+| bootstrap | 4000 resamples over images, percentile interval | `averages_build.py` |
+| thumbnail size | area-averaged, one factor for both axes, about 256 px | `averages_thumbnails.py` |
+
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060

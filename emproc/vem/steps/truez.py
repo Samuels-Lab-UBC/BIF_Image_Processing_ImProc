@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.vem.steps.truez -- quantify "true Z" resampling and its effect on noise.
+
+Purpose
+    A "true Z" volume is NOT the raw data: every virtual slice is a linear blend of two
+    physical slices that were milled at irregular Z spacing (see emproc.vem.fibics). This step
+      (A) summarises physical vs virtual Z spacing for every interpolation sidecar listed in
+          the inventory (files named "*_interpolation.xml") and for the sidecar configured as
+          truez.interpolation_xml, even when its folder was not inventoried; identical copies
+          are counted once, so the table is never empty;
+      (B) for one volume that has both the MRC and its sidecar, measures per-slice noise and
+          tests the prediction that blending scales the noise standard deviation by
+          sqrt(w^2 + (1-w)^2), where w = File1Fraction (1.0 for a pure slice, 0.707 for a
+          50/50 blend, assuming independent noise in the two source slices).
+    Consequence for a pipeline: noise in a true-Z volume is slice-dependent and correlated
+    along Z, so self-supervised denoisers that assume independent voxel noise should be
+    trained on the physical slices, not on the true-Z volume.
+
+Inputs (configuration section `truez`)
+    mrc                 8-bit true-Z MRC volume for part B
+    interpolation_xml   its interpolation sidecar
+    margin_px           optional, default 40: pixels trimmed inside the region that is valid
+                        (non-zero) in all slices
+    regime_step         optional, default 0.15: relative step in the smoothed noise level that
+                        starts a new noise regime
+    inventory_csv       optional; default <work_dir>/inventory/inventory.csv (step `inventory`)
+Outputs (<work_dir>/truez/)
+    z_interpolation_summary.csv   one row per distinct sidecar: xml, n_virtual_slices,
+                                  n_physical_files, virtual_dz_nm, physical_dz_nm_median / p05 /
+                                  p95 / max, z_span_um, source_dir
+    noise_vs_blend.csv            per virtual slice: virtual_slice, w, predicted_factor, sigma,
+                                  src1, src2
+    noise_regimes.csv             per noise regime: first_slice, last_slice, n, sigma_median,
+                                  spearman_rho, p_value, sigma_near_half_blend, n_half,
+                                  sigma_near_pure, n_pure, ratio_half_to_pure
+Method notes
+    Valid crop: the acquisition field of view can change during a run and the software pads
+    with zeros; zero padding would bias any noise estimate, so the largest window that is
+    non-zero in every slice is used, shrunk by margin_px. The largest fraction of zero pixels
+    inside that crop over all slices must not exceed ZERO_FRACTION_MAX (1 %); above it the
+    crop still holds padding (or clipped pixels), the noise estimates are biased, and the
+    step returns 1 (FAILED) after the tables are written.
+    Regimes: acquisition settings can change during a run, giving step changes in noise level.
+    The series is split where the 9-slice running median jumps by more than regime_step times
+    the overall median; pieces shorter than 15 slices (transitions) are not analysed.
+    "Near half blend" means predicted factor < 0.78, "near pure" > 0.95.
+How to run
+    python -m emproc.vem --config <yaml> --steps inventory,truez
+Runtime: reads the volume once (memory-mapped, one slice at a time); scales with its size.
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import hashlib
+import os
+
+import numpy as np
+import pandas as pd
+
+from emproc.vem.fibics import parse_interpolation_xml
+from emproc.vem.mrc import open_mrc_uint8, read_mrc_header
+from emproc.vem.noise import noise_sigma
+from emproc.vem.steps.mrc import inventory_table
+
+SUMMARY_COLUMNS = ["xml", "n_virtual_slices", "n_physical_files", "virtual_dz_nm", "physical_dz_nm_median",
+                   "physical_dz_nm_p05", "physical_dz_nm_p95", "physical_dz_nm_max", "z_span_um", "source_dir"]
+ZERO_FRACTION_MAX = 0.01   # largest zero-pixel fraction inside the crop of any slice that counts as "no padding"
+REGIME_COLUMNS = ["first_slice", "last_slice", "n", "sigma_median", "spearman_rho", "p_value",
+                  "sigma_near_half_blend", "n_half", "sigma_near_pure", "n_pure"]
+
+
+def summarise_xmls(inv: pd.DataFrame, extra=()) -> pd.DataFrame:
+    """Part A: one row per distinct interpolation sidecar (duplicates removed by MD5 of the content).
+
+    `extra`: sidecar paths summarised in addition to those of the inventory (the configured one)."""
+    rows, seen = [], set()
+    paths = [os.path.join(r.root, r.reldir, r["name"])
+             for _, r in inv[inv["name"].astype(str).str.endswith("_interpolation.xml")].iterrows()]
+    for path in paths + [str(p) for p in extra]:
+        with open(path, "rb") as fh:
+            digest = hashlib.md5(fh.read()).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        ip = parse_interpolation_xml(path)
+        dv = np.diff(ip["virtual_z_um"]) * 1000.0      # nm
+        dp = np.diff(ip["physical_z_um"]) * 1000.0     # nm
+        rows.append(dict(xml=os.path.basename(path), n_virtual_slices=len(ip["w"]),
+                         n_physical_files=ip["n_physical_files"],
+                         virtual_dz_nm=round(float(np.median(dv)), 3),
+                         physical_dz_nm_median=round(float(np.median(dp)), 2),
+                         physical_dz_nm_p05=round(float(np.percentile(dp, 5)), 2),
+                         physical_dz_nm_p95=round(float(np.percentile(dp, 95)), 2),
+                         physical_dz_nm_max=round(float(dp.max()), 2),
+                         z_span_um=round(float(np.ptp(ip["virtual_z_um"])), 3),
+                         source_dir=ip["source_dir"]))
+    return pd.DataFrame(rows, columns=SUMMARY_COLUMNS)
+
+
+def common_valid_crop(vol, margin: int) -> tuple[slice, slice]:
+    """Largest x/y window that is non-zero in every slice, shrunk by `margin` (see Method notes)."""
+    nz, ny, nx = vol.shape
+    xs = np.array([np.flatnonzero(np.asarray(vol[z, ny // 2, :]) > 0)[[0, -1]] for z in range(nz)])
+    xc = int((xs[:, 0].max() + xs[:, 1].min()) // 2)   # a column inside the common x range
+    ys = np.array([np.flatnonzero(np.asarray(vol[z, :, xc]) > 0)[[0, -1]] for z in range(nz)])
+    x0, x1 = int(xs[:, 0].max()) + margin, int(xs[:, 1].min()) - margin
+    y0, y1 = int(ys[:, 0].max()) + margin, int(ys[:, 1].min()) - margin
+    fov_changes = np.flatnonzero(np.abs(np.diff(xs[:, 1])) > 50) + 1
+    print(f"valid crop x {x0}:{x1}, y {y0}:{y1}; field of view changes at virtual slices {fov_changes.tolist()}")
+    return slice(y0, y1), slice(x0, x1)
+
+
+def run(cfg) -> int:
+    """Write the three tables. Returns 1 if the crop holds more zero pixels than ZERO_FRACTION_MAX, else 0."""
+    from scipy.stats import spearmanr
+
+    out = cfg.out_dir("truez")
+    margin = cfg.get("truez", "margin_px", 40)
+    step = cfg.get("truez", "regime_step", 0.15)
+    inv = inventory_table(cfg, "truez")
+
+    # ---- Part A ------------------------------------------------------------
+    summ = summarise_xmls(inv, extra=[cfg.require("truez", "interpolation_xml")])
+    summ.to_csv(out / "z_interpolation_summary.csv", index=False)
+    print(summ.drop(columns=["source_dir"]).to_string(index=False))
+
+    # ---- Part B ------------------------------------------------------------
+    mrc_path, xml_path = cfg.require("truez", "mrc"), cfg.require("truez", "interpolation_xml")
+    vol = open_mrc_uint8(mrc_path)
+    ip = parse_interpolation_xml(xml_path)
+    nz = vol.shape[0]
+    if len(ip["w"]) != nz:
+        raise ValueError(f"sidecar and MRC disagree on the number of virtual slices ({len(ip['w'])} vs {nz})")
+    hdr_dz = read_mrc_header(mrc_path)["voxel_z_nm"]
+    xml_dz = float(np.median(np.diff(ip["virtual_z_um"])) * 1000.0)
+    print(f"virtual dz: MRC header {hdr_dz:.3f} nm vs sidecar {xml_dz:.3f} nm "
+          f"(ratio {hdr_dz / xml_dz:.4f}; (nz-1)/nz = {(nz - 1) / nz:.4f})")
+
+    ysl, xsl = common_valid_crop(vol, margin)
+    pred = np.sqrt(ip["w"] ** 2 + (1.0 - ip["w"]) ** 2)
+    sigma = np.empty(nz)
+    zero_frac = 0.0
+    for z in range(nz):
+        crop = np.asarray(vol[z, ysl, xsl])
+        zero_frac = max(zero_frac, float((crop == 0).mean()))
+        sigma[z] = noise_sigma(crop)
+    print(f"largest zero fraction inside the crop: {zero_frac:.4f} (must be ~0)")
+    pd.DataFrame(dict(virtual_slice=np.arange(nz), w=ip["w"], predicted_factor=pred, sigma=sigma,
+                      src1=ip["src1"], src2=ip["src2"])).to_csv(out / "noise_vs_blend.csv", index=False)
+
+    # Regimes: split where the 9-slice running median jumps by more than `step` (relative).
+    med = pd.Series(sigma).rolling(9, center=True, min_periods=1).median().to_numpy()
+    cuts = [0] + (np.flatnonzero(np.abs(np.diff(med)) > step * np.median(med)) + 1).tolist() + [nz]
+    rows = []
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        if b - a < 15:          # transition slices between regimes are not analysed
+            continue
+        rho, p = spearmanr(pred[a:b], sigma[a:b])
+        half = sigma[a:b][pred[a:b] < 0.78]     # close to a 50/50 blend
+        pure = sigma[a:b][pred[a:b] > 0.95]     # close to a single physical slice
+        rows.append(dict(first_slice=a, last_slice=b - 1, n=b - a, sigma_median=round(float(np.median(sigma[a:b])), 2),
+                         spearman_rho=round(float(rho), 2), p_value=float(p),
+                         sigma_near_half_blend=round(float(np.median(half)), 2) if len(half) else np.nan,
+                         n_half=len(half),
+                         sigma_near_pure=round(float(np.median(pure)), 2) if len(pure) else np.nan,
+                         n_pure=len(pure)))
+    reg = pd.DataFrame(rows, columns=REGIME_COLUMNS)
+    reg["ratio_half_to_pure"] = (reg.sigma_near_half_blend / reg.sigma_near_pure).round(2)
+    reg.to_csv(out / "noise_regimes.csv", index=False)
+    print(reg.to_string(index=False))
+    print(f"wrote z_interpolation_summary.csv, noise_vs_blend.csv and noise_regimes.csv in {out}")
+    if zero_frac > ZERO_FRACTION_MAX:
+        print(f"FAILED: largest zero fraction inside the crop {zero_frac:.4f} exceeds {ZERO_FRACTION_MAX}: the crop "
+              f"holds zero padding, so the noise values in noise_vs_blend.csv and noise_regimes.csv are biased "
+              f"(see the valid crop printed above; truez.margin_px trims it)")
+        return 1
+    return 0

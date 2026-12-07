@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.vem.steps.export_compare -- voxel-for-voxel check of the open-source session reader against a
+TIFF export made inside Dragonfly.
+
+What this step can and cannot show
+    The reference is the folder written by macros/emproc/dragonfly_export_session.py, which a
+    person must run inside Dragonfly. Until the configuration points to such a folder, this
+    step prints what is missing and returns NOT_VERIFIED (shown as NOT VERIFIED, exit code 1):
+    a check that compared nothing is never reported as a success.
+    The same file layout is written by the step `session_read` (export_titles), into
+    <work_dir>/session_read/export_<tag>/.
+    Comparing the reader with its own export only tests this step's plumbing: it cannot show
+    that the reader is right.
+
+Purpose
+    For every object listed as "exported" in export_manifest.csv:
+      1. find the same object in the session (by GUID; else by class + title + grid if unique),
+      2. decode it with emproc.vem.caifz (channel -> uint8 volume; ROI -> 0/1; multi-ROI -> label image),
+      3. load the TIFF and compare shape and every voxel.
+    If an object differs, simple explanations are tested and named in the `diagnosis` column:
+      channel   a flip along z, y or x; Dragonfly having applied ValueSlope / ValueOffset
+      labels    a flip along z, y or x; same foreground but different label numbers
+    Runtime-only objects: Dragonfly can return objects that it creates when it loads a session
+    and that are not stored in the session file (seen with Dragonfly 2027.1: a channel titled
+    "volume_roi_channel <multi-ROI title>" for a multi-ROI). An exported object that has no match
+    in the session AND is marked not representable (is_representable False in the manifest) is
+    listed with result "runtime-only (not compared)" and does not fail the step. Any other object
+    without a match, and every object whose voxels differ, fails it.
+    Export failures: an object the macro could not export (manifest status "ERROR", with the
+    exception text in the column `error`) is listed with result "export failed (not compared)"
+    and the macro's error as diagnosis. Such an object was never compared, so while any exist
+    the step does not report the reader as verified: it returns NOT_VERIFIED (exit code 1)
+    even when every exported object is identical.
+    Also listed on the console: every object that is not identical (with its diagnosis), and
+    session objects absent from the manifest (e.g. objects Dragonfly did not return).
+
+Inputs (configuration)
+    session.path                 the session the export was made from (or --session)
+    export_compare.export_dir    folder holding export_manifest.csv and the TIFF files
+    export_compare.tag           optional suffix of the output table (default "dragonfly_export")
+Outputs (<work_dir>/export_compare/)
+    reader_vs_export_<tag>.csv   one row per compared object: kind, title, guid, matched_by,
+                                 shape_export, shape_reader, dtype_export, dtype_reader, voxels,
+                                 voxels_different, identical, diagnosis, result
+                                 (result: identical | different | not matched |
+                                 runtime-only (not compared) | export failed (not compared))
+Return value
+    0  at least one object was compared, every compared object is voxel-identical and no
+       object failed to export
+    1  at least one object differs, or could not be matched and is not runtime-only
+    NOT_VERIFIED (3)  no export manifest, nothing in it could be compared, or at least one
+       object has manifest status ERROR (and none differs)
+How to run
+    python -m emproc.vem --config <yaml> --steps export-compare
+Runtime: every exported object is decoded and its TIFF read once. Memory: about 2 x the decoded
+    volume of the largest object while it is compared.
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import re
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from emproc.vem import caifz
+from emproc.vem.steps import NOT_VERIFIED
+
+KIND_CLASS = {"channel": caifz.CLASS_CHANNEL, "roi": caifz.CLASS_ROI, "multiroi": caifz.CLASS_MULTIROI}
+FLIPS = {"flip z": (0,), "flip y": (1,), "flip x": (2,), "flip z+y": (0, 1), "flip y+x": (1, 2), "flip z+x": (0, 2),
+         "flip z+y+x": (0, 1, 2)}
+MANIFEST_NAME = "export_manifest.csv"
+RESULT_COLUMNS = ["kind", "title", "guid", "matched_by", "shape_export", "shape_reader", "dtype_export",
+                  "dtype_reader", "voxels", "voxels_different", "identical", "diagnosis", "result"]
+RUNTIME_ONLY = "runtime-only (not compared)"
+EXPORT_FAILED = "export failed (not compared)"
+
+
+def is_false(text) -> bool:
+    """True for a manifest cell that says False (the macro writes Python's True / False)."""
+    return str(text).strip().lower() in ("false", "0", "no")
+
+
+def norm_guid(text: str) -> str:
+    """32 upper-case hex digits of a GUID, whatever punctuation or class suffix surrounds them."""
+    m = re.match(r"[0-9A-Fa-f]{32}", re.sub(r"[-{}\s]", "", str(text)))
+    return m.group(0).upper() if m else ""
+
+
+def decode(session, records, entry, kind):
+    """Decode one object to the dense (z, y, x) array the export holds."""
+    nx, ny, nz = entry["geom"]["n"]
+    if kind == "channel":
+        return caifz.read_caifz_channel(session, records, entry)
+    if kind == "roi":
+        return caifz.runs_to_volume(*caifz.read_caifz_roi_runs(session, records, entry), 1, (nz, ny, nx))
+    b, e, lab = caifz.read_caifz_multiroi_runs(session, records, entry)
+    return caifz.runs_to_volume(b, e, lab, (nz, ny, nx))
+
+
+def diagnose(kind, exported, reader, entry) -> str:
+    """Name the first simple transformation of the reader's array that reproduces the export."""
+    for name, axes in FLIPS.items():
+        if np.array_equal(exported, np.flip(reader, axis=axes)):
+            return name
+    if kind == "channel":
+        slope = float(entry["obj"].findtext("ValueSlope") or 1.0)
+        offset = float(entry["obj"].findtext("ValueOffset") or 0.0)
+        scaled = reader.astype(np.float64) * slope + offset
+        if np.allclose(exported.astype(np.float64), scaled, atol=0.5):
+            return f"export == reader * ValueSlope ({slope:.6g}) + ValueOffset ({offset:.6g}) within 0.5"
+        return "unexplained"
+    if np.array_equal(exported != 0, reader != 0):
+        return "same foreground, different label numbers"
+    return "unexplained"
+
+
+def run(cfg) -> int:
+    """Compare the export with the reader; see the module header for the return value."""
+    session = cfg.session_path
+    exp = Path(cfg.require("export_compare", "export_dir"))
+    tag = cfg.get("export_compare", "tag", "dragonfly_export")
+    manifest = exp / MANIFEST_NAME
+    if not manifest.is_file():
+        print("NOTHING COMPARED, so the reader is NOT VERIFIED. No export manifest found at:", manifest)
+        print("Run macros/emproc/dragonfly_export_session.py inside Dragonfly (see macros/emproc/README.md),\n"
+              "then set export_compare.export_dir in the configuration to the folder it wrote.")
+        return NOT_VERIFIED
+    import tifffile
+
+    man = pd.read_csv(manifest, dtype=str).fillna("")
+    exported = man[man.status == "exported"]
+    export_errors = man[man.status == "ERROR"]          # objects the macro failed to export: listed, never compared
+    print(f"manifest: {len(man)} objects listed, {len(exported)} exported; statuses {man.status.value_counts().to_dict()}")
+    _idx, records, all_objs = caifz.load_session(session)
+    objs = [o for o in all_objs if o["cls"] in KIND_CLASS.values()]
+    by_guid = {o["guid"]: o for o in objs}
+
+    rows, used = [], set()
+    for _, r in exported.iterrows():
+        row = dict(kind=r.kind, title=r.title, guid=r.guid, matched_by="", shape_export="", shape_reader="",
+                   dtype_export="", dtype_reader="", voxels="", voxels_different="", identical=False, diagnosis="",
+                   result="")
+        entry = by_guid.get(norm_guid(r.guid))
+        if entry is not None and entry["cls"] == KIND_CLASS.get(r.kind):
+            row["matched_by"] = "guid"
+        else:
+            cand = [o for o in objs if o["cls"] == KIND_CLASS.get(r.kind) and o["title"] == r.title
+                    and [str(n) for n in o["geom"]["n"]] == [r.nx, r.ny, r.nz]]
+            entry = cand[0] if len(cand) == 1 else None
+            row["matched_by"] = "class+title+grid" if entry is not None else f"NOT MATCHED ({len(cand)} candidates)"
+        if entry is None:
+            if is_false(r.get("is_representable", "")):
+                row["diagnosis"] = ("runtime-only: marked not representable by Dragonfly and not stored in the "
+                                    "session file")
+                row["result"] = RUNTIME_ONLY
+            else:
+                row["diagnosis"] = "object not found in the session"
+                row["result"] = "not matched"
+            rows.append(row)
+            print(f"  {r.kind:<8s} {r.title[:50]:<50s} {row['result'].upper()}: {row['diagnosis']}")
+            continue
+        used.add(entry["guid"])
+        reader = decode(session, records, entry, r.kind)
+        tif = tifffile.imread(exp / r.output_file)
+        row.update(shape_export="x".join(map(str, tif.shape)), shape_reader="x".join(map(str, reader.shape)),
+                   dtype_export=str(tif.dtype), dtype_reader=str(reader.dtype), voxels=int(reader.size))
+        if tif.size != reader.size:
+            row["diagnosis"] = "different number of voxels"
+            row["result"] = "different"
+            rows.append(row)
+            print(f"  {r.kind:<8s} {r.title[:50]:<50s} DIFFERENT: {row['diagnosis']}")
+            continue
+        tif = tif.reshape(reader.shape)                 # a single-slice TIFF is read back as 2-D
+        if r.kind == "roi":
+            tif = (tif != 0).astype(np.uint8)
+        ndiff = int(np.count_nonzero(tif != reader))
+        row.update(voxels_different=ndiff, identical=ndiff == 0)
+        row["diagnosis"] = "identical" if ndiff == 0 else diagnose(r.kind, tif, reader, entry)
+        row["result"] = "identical" if ndiff == 0 else "different"
+        rows.append(row)
+        print(f"  {r.kind:<8s} {r.title[:50]:<50s} {'IDENTICAL' if ndiff == 0 else f'{ndiff} voxels differ; ' + row['diagnosis']}")
+    for _, r in export_errors.iterrows():
+        rows.append(dict(kind=r.kind, title=r.title, guid=r.guid, matched_by="", shape_export="", shape_reader="",
+                         dtype_export="", dtype_reader="", voxels="", voxels_different="", identical=False,
+                         diagnosis="export failed in Dragonfly: "
+                                   + (r.get("error", "") or "no error text in the manifest"),
+                         result=EXPORT_FAILED))
+        print(f"  {r.kind:<8s} {r.title[:50]:<50s} EXPORT FAILED: {r.get('error', '')}")
+
+    out = pd.DataFrame(rows, columns=RESULT_COLUMNS)
+    out_dir = cfg.out_dir("export_compare")
+    out.to_csv(out_dir / f"reader_vs_export_{tag}.csv", index=False)
+    absent = [o for o in objs if o["guid"] not in used]
+    counts = out.result.value_counts().to_dict() if len(out) else {}
+    n_ok, n_runtime = counts.get("identical", 0), counts.get(RUNTIME_ONLY, 0)
+    n_export_failed = counts.get(EXPORT_FAILED, 0)
+    n_compared = n_ok + counts.get("different", 0)
+    n_bad = len(out) - n_ok - n_runtime - n_export_failed
+    print(f"compared {n_compared} exported objects: {n_ok} voxel-identical, {n_compared - n_ok} not; "
+          f"not matched in the session: {counts.get('not matched', 0)}; runtime-only, not compared: {n_runtime}; "
+          f"export failed, not compared: {n_export_failed}")
+    for _, b in out[~out.result.isin(["identical", RUNTIME_ONLY, EXPORT_FAILED])].iterrows():
+        print(f"    NOT IDENTICAL  {b.kind}  {b.title!r}  matched_by={b.matched_by}  diagnosis: {b.diagnosis}")
+    print(f"session objects (channels, ROIs, multi-ROIs) not in the export: {len(absent)} of {len(objs)}")
+    for o in absent[:10]:
+        print(f"    {o['cls']}  {o['title']!r}  representable={o['obj'].attrib.get('isRepresentable')}")
+    print("wrote", out_dir / f"reader_vs_export_{tag}.csv")
+    if n_bad:
+        return 1
+    if n_export_failed:
+        print(f"NOT VERIFIED: {n_export_failed} object(s) failed to export (manifest status ERROR) and were not "
+              f"compared, so the reader is NOT VERIFIED for them; see the result column of the table.")
+        return NOT_VERIFIED
+    if n_compared == 0:
+        print("NOTHING COMPARED: no exported object could be compared, so the reader is NOT VERIFIED.")
+        return NOT_VERIFIED
+    return 0

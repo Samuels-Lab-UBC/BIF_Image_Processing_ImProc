@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.qc.consolidate -- one row per catalogue item: treatment, references, intensity flag, FLIM flag, visual score
+(step consolidate).
+
+Inputs
+    <qc>/04_control_assignment.csv                          per-image treatment, expected channel, control tier
+    <qc>/03_acquisition_settings_per_channel.csv            excitation lines (reference_excitation_match)
+    <qc>/intensity/intensity_flags.csv                      pre-specified intensity rule (intensity-flags)
+    <qc>/flim/flim_flags.csv, flim_flags_sensitivity.csv    lifetime flags (flim-flags); files carry "#" comment lines
+    <qc>/visual_review/visual_review_unblinded.csv          blinded visual scores, round 1
+    <qc>/visual_review/visual_review_round2_unblinded.csv   blinded visual scores, round 2 (blind repeats dropped)
+Outputs
+    <qc>/treatment_flags.csv                 one row per row of table 04
+    <qc>/treatment_flags_summary_by_date.csv one row per date x session x channel family x treatment (independent treated images)
+Definitions
+    reference_excitation_match  whether the reference images used for the intensity flag were excited with the same laser
+                              lines as the image (all / some / none).  "none" makes the intensity comparison uninformative.
+    intensity_evidence        'above control' / 'candidate' (the pre-specified flag); 'absolute criteria met, ratio criterion
+                              not met' (flag is 'not above control' but mean AND pixel-fraction criteria are met); 'none';
+                              'not assessable'.
+    item_role                 positive control / reference / treated / not evaluable.
+    evidence_summary_posthoc  DEFINED AFTER UNBLINDING, descriptive only.  Visual evidence = blinded score S.
+                              S and any intensity evidence -> 'intensity and visual evidence'; S alone -> 'visual evidence only';
+                              flag above control/candidate without S -> 'intensity flag only (not supported by eye)';
+                              otherwise 'no evidence of signal above autofluorescence' (or 'not assessable').
+    Derived images and duplicate acquisitions (parent_item set) take the visual score of their parent and are not
+    independent observations.
+Parameters
+    --qc DIR (required)
+Exit code
+    0 written; 1 intensity-report recorded failed hard checks for <qc>/intensity/intensity_flags.csv (nothing is
+    written; one line says why); 2 --qc lies inside the code repository. Without <qc>/intensity/qa_checks.json the
+    step runs as before and says that the intensity tables were used without those checks. Item ids are read as
+    text (lmproc.qc.schema.ID_DTYPES).
+How to run
+    python -m lmproc.qc consolidate --qc <qc folder>
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import argparse, json, os, sys
+import numpy as np, pandas as pd
+
+CREDIT = "Reilly Perovich, ORCID 0009-0002-2767-9060"
+def b(x): return str(x).lower() in ("true", "1", "yes")
+
+# ---- decision rules (module level so that tests can call them) ----
+def intensity_evidence(r):
+    if r.intensity_flag in ("above control", "candidate"): return r.intensity_flag
+    if r.intensity_flag == "not assessable": return "not assessable"
+    if b(r.absolute_criteria_met): return "absolute criteria met, ratio criterion not met"
+    return "none"
+
+def role(r):
+    rc = r.reference_class if isinstance(r.reference_class, str) else ""
+    if rc.startswith("positive"): return "positive control"
+    if rc: return "reference"
+    if isinstance(r.channel_map_status, str) and r.channel_map_status.startswith("resolved"): return "treated"
+    return "not evaluable (no fluorescence channel, treatment unresolved or not converted)"
+
+def summary(r):
+    if r.item_role == "reference": return "reference image"
+    if r.item_role.startswith("not evaluable"): return "not evaluable"
+    ie, v = r.intensity_evidence, r.visual_score
+    q = ie in ("above control", "candidate", "absolute criteria met, ratio criterion not met")
+    if v == "S" and q: return "intensity and visual evidence"
+    if v == "S": return "visual evidence only"
+    if ie in ("above control", "candidate"): return "intensity flag only (not supported by eye)"
+    if ie == "not assessable" and v in ("U", "not reviewed"): return "not assessable"
+    return "no evidence of signal above autofluorescence"
+
+def nmset(s):
+    try: return tuple(sorted({int(round(float(d["nm"]))) for d in json.loads(s)}))
+    except Exception: return None
+
+def exclass(r):
+    if not isinstance(r.control_items_used, str): return "no reference used"
+    f = r.reference_excitation_match_fraction
+    if pd.isna(f): return "excitation not recorded"
+    if f == 1: return "all references share the excitation lines"
+    if f == 0: return "no reference shares the excitation lines: intensity and ratio comparison uninformative"
+    return "some references share the excitation lines"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m lmproc.qc consolidate", description="One row per catalogue item with every flag.")
+    ap.add_argument("--qc", required=True, help="QC folder"); QC = ap.parse_args(argv).qc
+    from lmproc.qc.guards import intensity_hard_checks, refuse_inside_repository
+    from lmproc.qc.schema import ID_DTYPES                       # item ids are text
+    refuse_inside_repository({"--qc (output treatment_flags*.csv)": QC})
+    refusal, note = intensity_hard_checks(os.path.join(QC, "intensity"))
+    if refusal:
+        print(refusal, file=sys.stderr); return 1
+    print(note)
+    CA = pd.read_csv(os.path.join(QC, "04_control_assignment.csv"), low_memory=False, dtype=ID_DTYPES)
+    IF = pd.read_csv(os.path.join(QC, "intensity", "intensity_flags.csv"), low_memory=False, dtype=ID_DTYPES)
+    FF = pd.read_csv(os.path.join(QC, "flim", "flim_flags.csv"), comment="#", low_memory=False, dtype=ID_DTYPES)
+    FS = pd.read_csv(os.path.join(QC, "flim", "flim_flags_sensitivity.csv"), comment="#", low_memory=False,
+                     dtype=ID_DTYPES)
+    dc = [c for c in FS.columns if "differ" in c.lower()][0]          # flag_differs_between_settings
+    prov = set(FS.loc[FS[dc].map(b), "item_id"])                     # FLIM class depends on settings tuned on these data
+    V1 = pd.read_csv(os.path.join(QC, "visual_review", "visual_review_unblinded.csv"), low_memory=False, dtype=ID_DTYPES)[["item_id", "code", "visual_score", "visual_note"]].assign(visual_round=1)
+    V2 = pd.read_csv(os.path.join(QC, "visual_review", "visual_review_round2_unblinded.csv"), low_memory=False,
+                     dtype=ID_DTYPES)
+    V2 = V2[~V2.why.str.startswith("blind repeat")][["item_id", "code", "visual_score", "visual_note"]].assign(visual_round=2)
+    VV = pd.concat([V1, V2], ignore_index=True); assert VV.item_id.is_unique
+    icol = ["item_id", "flag", "stability", "reason", "inherited_from", "own_flag", "tier", "flag_cap", "n_control", "control_items_used", "signal_units", "c1_mean_above_ctrl",
+            "c2_pixel_fraction_above_ctrl", "absolute_criteria_met", "c3_ratio_above_ctrl", "c1_fold_over_ctrl_max", "ratio_n_above_ctrl", "ratio_n_other_channels_tested",
+            "alt_without_ratio", "alt_ratio_any", "independent_observation"]
+    T = CA.merge(IF[icol].rename(columns={"flag": "intensity_flag", "stability": "intensity_stability", "reason": "intensity_reason", "tier": "intensity_tier", "n_control": "n_control_used"}), on="item_id", validate="one_to_one")
+    fl_extra = [c for c in FF.columns if c in ("flag_reason", "part_a_class", "fluorophore_consistency", "fluorophore_reference", "reference_used", "fluorophore_class")]
+    T = T.merge(FF[["item_id", "flim_flag"] + fl_extra].rename(columns={"flag_reason": "flim_flag_reason", "part_a_class": "flim_shift_class"}), on="item_id", how="left", validate="one_to_one")
+    T["flim_flag_provisional"] = np.where(T.item_id.isin(prov), "provisional: class depends on analysis settings tuned on these data", np.where(T.flim_flag.notna(), "no", ""))
+    T = T.merge(VV.rename(columns={"code": "visual_code"}), on="item_id", how="left", validate="one_to_one")
+    T["visual_basis"] = np.where(T.visual_score.notna(), "own image, blinded", "")
+    par = T.set_index("item_id")[["visual_score", "visual_note"]]
+    m_ = T.visual_score.isna() & T.parent_item.astype(str).isin(set(T.item_id))     # parent is a catalogue item
+    T.loc[m_, "visual_score"] = T.loc[m_, "parent_item"].map(par.visual_score); T.loc[m_, "visual_note"] = T.loc[m_, "parent_item"].map(par.visual_note)
+    T.loc[m_ & T.visual_score.notna(), "visual_basis"] = "inherited from parent acquisition"
+    T["visual_score"] = T.visual_score.fillna("not reviewed")
+
+    T["intensity_evidence"] = T.apply(intensity_evidence, axis=1)
+    T["item_role"] = T.apply(role, axis=1)
+    T["evidence_summary_posthoc"] = T.apply(summary, axis=1)
+    # ---- do the references share the excitation lines of the image? ----
+    # Channel ratios and absolute intensities depend on the excitation wavelength (decisive for multiphoton data, where the
+    # line is tuned per experiment).  An image whose references were all excited at other wavelengths has no valid intensity
+    # comparison: its flag "not above control" is then uninformative, not a negative result.
+    ST = pd.read_csv(os.path.join(QC, "03_acquisition_settings_per_channel.csv"), low_memory=False, dtype=ID_DTYPES)
+    ST["ex_nm"] = ST.excitation.map(lambda s: nmset(s) if isinstance(s, str) else None)
+    acq_ex = ST.dropna(subset=["ex_nm"]).groupby("item_id").ex_nm.agg(lambda s: tuple(sorted(set(x for t in s for x in t))))   # all lines of the acquisition
+    def exfrac(r):
+        if not isinstance(r.control_items_used, str): return np.nan
+        me = acq_ex.get(r.item_id); oth = [acq_ex.get(c) for c in r.control_items_used.split(";")]; oth = [o for o in oth if o is not None]
+        return float(np.mean([o == me for o in oth])) if (me is not None and oth) else np.nan
+    T["excitation_lines_nm"] = T.item_id.map(lambda i: "+".join(str(x) for x in acq_ex.get(i)) if acq_ex.get(i) is not None else "")
+    T["reference_excitation_match_fraction"] = T.apply(exfrac, axis=1)
+    T["reference_excitation_match"] = T.apply(exclass, axis=1)
+    T["evidence_summary_note"] = "descriptive synthesis defined after unblinding; intensity_flag (pre-specified rule), absolute_criteria_met and visual_score are the primary columns"
+    T["credit"] = CREDIT
+    out_cols = ["item_id", "acq_date", "session_folder", "image_name", "organism", "instrument", "ch_family", "series_class", "unit_role", "independent_observation", "parent_item", "item_role", "treatment", "reference_class", "treatment_source",
+                "expected_colour", "expected_channels", "expected_channel_names", "expected_band_nm", "channel_map_status", "assessability", "control_tier", "intensity_tier", "n_control_used", "control_items_used",
+                "intensity_flag", "intensity_stability", "intensity_reason", "own_flag", "inherited_from", "flag_cap", "signal_units", "c1_mean_above_ctrl", "c2_pixel_fraction_above_ctrl", "absolute_criteria_met", "c3_ratio_above_ctrl",
+                "c1_fold_over_ctrl_max", "ratio_n_above_ctrl", "ratio_n_other_channels_tested", "alt_without_ratio", "alt_ratio_any", "intensity_evidence", "excitation_lines_nm", "reference_excitation_match", "reference_excitation_match_fraction",
+                "flim", "flim_flag", "flim_flag_reason", "flim_shift_class", "fluorophore_reference", "fluorophore_consistency", "flim_flag_provisional",
+                "visual_score", "visual_note", "visual_basis", "visual_round", "visual_code", "evidence_summary_posthoc", "evidence_summary_note", "credit"]
+    TF = T[[c for c in out_cols if c in T.columns]].sort_values("item_id").reset_index(drop=True)
+    assert len(TF) == len(CA) and TF.item_id.is_unique
+    TF.to_csv(os.path.join(QC, "treatment_flags.csv"), index=False)
+
+    # ---- per-date summary of the independent treated images ----
+    chk = pd.read_csv(os.path.join(QC, "treatment_flags.csv"), low_memory=False, dtype=ID_DTYPES)
+    io = chk[chk.independent_observation.map(b)]; tr = io[io.item_role == "treated"].copy()
+    short = {"intensity and visual evidence": "intensity+visual", "visual evidence only": "visual only", "intensity flag only (not supported by eye)": "intensity only",
+             "no evidence of signal above autofluorescence": "no evidence", "not assessable": "not assessable"}
+    tr["ev"] = tr.evidence_summary_posthoc.map(short); key = ["acq_date", "session_folder", "organism", "ch_family", "treatment"]
+    bd = tr.pivot_table(index=key, columns="ev", values="item_id", aggfunc="count", fill_value=0).reset_index()
+    for c in short.values():
+        if c not in bd: bd[c] = 0
+    bd["n_images"] = bd[list(short.values())].sum(axis=1); bd["n_any_evidence"] = bd[["intensity+visual", "visual only", "intensity only"]].sum(axis=1)
+    tiers = tr.groupby(key).control_tier.agg(lambda x: "; ".join(sorted({str(t)[:2].strip() for t in x.dropna()}))).rename("control_tiers").reset_index()
+    bd = bd.merge(tiers, on=key)[key + ["n_images", "intensity+visual", "visual only", "intensity only", "no evidence", "not assessable", "n_any_evidence", "control_tiers"]]
+    bd.to_csv(os.path.join(QC, "treatment_flags_summary_by_date.csv"), index=False)
+    print("treatment_flags.csv rows", len(chk), "| roles:", chk.item_role.str.slice(0, 22).value_counts().to_dict())
+    print("independent treated:", len(tr), tr.evidence_summary_posthoc.value_counts().to_dict())
+    print("summary groups:", len(bd), "| with any evidence:", int((bd.n_any_evidence > 0).sum()))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

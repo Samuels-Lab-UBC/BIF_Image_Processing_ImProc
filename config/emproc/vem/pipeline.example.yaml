@@ -1,0 +1,158 @@
+# config/emproc/vem/pipeline.example.yaml -- TEMPLATE configuration for the vEmProc command line
+# (python -m emproc.vem; the volume-EM arm of emproc).
+#
+# Copy this file OUTSIDE the repository, replace every "<...>" placeholder with a real value and
+# run, from the repository root:
+#     python -m emproc.vem --config <your copy>.yaml --steps all
+#     python -m emproc.vem --config <your copy>.yaml --steps inventory,mrc,truez
+#     python -m emproc.vem --list-steps
+#
+# Rules
+#   * Every data-specific name lives here: folders, session files, object titles, class names,
+#     thresholds. The code holds none.
+#   * One section per step, named like the step (underscores). Under --steps all a step whose
+#     section is deleted or commented out is SKIPPED with a message; a step named in --steps
+#     without its section is refused (exit code 2). A step that needs no key is enabled with an
+#     empty mapping, written `{}`.
+#   * A value that still looks like "<...>" is rejected with an error naming the key.
+#   * Unknown sections or keys are rejected (protection against typing mistakes).
+#   * Paths are used as written; a relative path is relative to the folder you run from.
+#     All input paths are read-only: vEmProc never writes next to the data.
+#   * In YAML, write Windows paths in single quotes so that backslashes are kept as they are.
+#
+# Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+
+# Folder that receives EVERY output, one sub-folder per step (inventory/, mrc/, truez/,
+# session_index/, session_read/, export_compare/, morpho/, traced/, versions/, mesh/).
+# It must be outside the repository; a folder inside it is refused.
+work_dir: "<folder outside the repository that receives all outputs>"
+
+# ---------------------------------------------------------------------------------------------
+# The Dragonfly session used by the steps session_index, session_read, export_compare, morpho,
+# traced and mesh. Can be replaced for one run with --session PATH (and --tag NAME).
+session:
+  # The .ORSSession (or .ORSObject) file. Read-only.
+  path: "<path to a Dragonfly .ORSSession>"
+  # Short name used in output file names (session_objects_<tag>.csv ...). Optional: without it
+  # the tag is derived from the file name.
+  tag: "session_a"
+
+# ---------------------------------------------------------------------------------------------
+# Step `inventory`: list every file under the data folders, and every folder that cannot be read.
+inventory:
+  # Folders to walk (read-only). One list item per folder.
+  roots:
+    - "<data folder 1>"
+    - "<data folder 2>"
+
+# Step `mrc`: header and completeness of every .mrc file listed by `inventory`.
+mrc: {}
+  # Optional key (replace `{}` by a mapping to use it):
+  # inventory_csv: "<inventory table to read instead of <work_dir>/inventory/inventory.csv>"
+
+# Step `truez`: true-Z resampling summary and per-slice noise against the blend weight.
+truez:
+  # 8-bit true-Z MRC volume whose noise is measured.
+  mrc: "<path to a true-Z .mrc volume>"
+  # Its interpolation sidecar written by the acquisition software.
+  interpolation_xml: "<path to the matching .mrc_interpolation.xml>"
+  # Pixels trimmed inside the region that is non-zero in all slices (optional, default 40).
+  margin_px: 40
+  # Relative step in the smoothed noise level that starts a new noise regime (optional,
+  # default 0.15).
+  regime_step: 0.15
+  # Optional: inventory table to read instead of <work_dir>/inventory/inventory.csv.
+  # inventory_csv: "<inventory table>"
+
+# ---------------------------------------------------------------------------------------------
+# Step `session_index`: object classes, titles and grids from the XML index (no decoding).
+session_index: {}
+
+# Step `session_read`: decode every channel, ROI and multi-ROI; catalogue + validation checks.
+session_read:
+  # Number of largest ROIs used for the grey-level layout control (optional, default 3).
+  label_controls: 3
+  # Optional export of chosen objects (exact titles) as TIFF + manifest, in the file layout of
+  # the Dragonfly export macro, into <work_dir>/session_read/export_<tag>/.
+  # export_titles:
+  #   - "object 1"
+  # Optional: path of the export macro whose TIFF writer is reused (default: the file
+  # macros/emproc/dragonfly_export_session.py of this repository).
+  # macro_file: "<path to dragonfly_export_session.py>"
+
+# Step `export_compare`: voxel-for-voxel comparison of the reader with a Dragonfly export.
+export_compare:
+  # Folder written by macros/emproc/dragonfly_export_session.py (holds export_manifest.csv).
+  # While this folder has no manifest the step reports that nothing was compared: NOT VERIFIED,
+  # exit code 1. Objects that Dragonfly creates at load time (not representable, not in the session
+  # file) are listed as "runtime-only (not compared)" and do not fail the step. Objects the macro
+  # failed to export (status ERROR) are listed as "export failed (not compared)": NOT VERIFIED,
+  # exit code 1.
+  export_dir: "<folder written by the Dragonfly export macro>"
+  # Suffix of the output table reader_vs_export_<tag>.csv (optional, default dragonfly_export).
+  tag: "dragonfly_export"
+
+# ---------------------------------------------------------------------------------------------
+# Step `morpho`: voxel counts, volumes, marching-cubes areas and object counts.
+morpho:
+  # Exact title of the multi-ROI to measure; it must exist exactly once in the session.
+  multiroi_title: "<title of the multi-ROI to analyse>"
+  # Exact titles of ROIs measured as whole classes (use [] for none). Each title must exist
+  # exactly once in the session, or the step fails.
+  class_roi_titles:
+    - "<title of a class-level ROI>"
+  # ROIs whose title STARTS WITH one of these are measured as per-object ROIs, class total only
+  # (use [] for none).
+  object_roi_prefixes:
+    - "<title prefix of per-object ROIs>"
+  # Per-object rows are written only for classes with at most this many connected objects.
+  max_objects: 200
+  # Optional cross-check: another session that stores one ROI per class (a path that does not
+  # exist fails the step) ...
+  # compare_session: "<path to another .ORSSession holding one ROI per class>"
+  # ... and which ROI title there corresponds to which label name of the multi-ROI
+  # (ROI title: label name).
+  # compare_roi_to_label:
+  #   "class_a ROI": "class_a"
+  #   "class_b ROI": "class_b"
+
+# Step `traced`: which slices of each object were traced by a person, which were interpolated.
+traced:
+  # Per-object ROIs are those whose title starts with one of these prefixes.
+  object_roi_prefixes:
+    - "<title prefix of per-object ROIs>"
+  # Detector thresholds on the rim index (see emproc/vem/steps/traced.py). They depend on the data:
+  # plot the rim index of your own objects, put rim_yes and rim_uncertain on either side of the
+  # valley between its two modes, and report that they were tuned on the same objects. The
+  # values below are starting points only.
+  rim_yes: 0.5
+  rim_uncertain: 0.2
+  # An undo buffer / multi-ROI counts as "sparse along z" if it occupies less than this
+  # fraction of the slices in its z-range ...
+  sparse_below: 0.5
+  # ... and an object as "filled along z" if it occupies at least this fraction.
+  filled_from: 0.9
+  # Slice-number multiple (1-based numbering) used for the round-number check: if tracing was
+  # planned on every n-th slice, put n here.
+  round_multiple: 5
+
+# Step `versions`: every saved version of a session found on disk, with header magic and format.
+versions:
+  # Folders to walk (read-only).
+  roots:
+    - "<data folder 1>"
+  # Only .ORSSession files whose name contains this text (case-insensitive) are listed.
+  name_contains: "<text common to the session file names>"
+  # Optional: folders whose path contains this text are counted as backup copies.
+  backup_marker: "<text that marks backup folders>"
+  # Optional: folders whose path contains this text are flagged as holding damaged files.
+  damaged_marker: "<text that marks folders of damaged files>"
+
+# Step `mesh`: a binary STL exported from Dragonfly against the decoded voxels of one class.
+mesh:
+  # Exact title of the multi-ROI that holds the class.
+  multiroi_title: "<title of the multi-ROI to analyse>"
+  # Name of the class (label) the mesh was made from.
+  label_name: "<label name used for the mesh comparison>"
+  # The binary STL file. Its unit is tested to be millimetres against the grid box.
+  stl: "<path to a binary .stl exported from Dragonfly>"

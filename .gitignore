@@ -1,0 +1,54 @@
+# never commit data or images
+*.tif
+*.tiff
+*.ome.tif
+*.ome.tiff
+*.ome.zarr/
+*.zarr/
+*.lif
+*.lof
+*.oir
+*.vsi
+*.ets
+*.czi
+*.nd2
+*.mrc
+*.rec
+*.ORSSession
+*.ORSObject
+*.h5
+*.hdf5
+*.npy
+*.npz
+# local configuration (commit only *.example.* templates)
+config/*.local.*
+# Python
+__pycache__/
+*.pyc
+# package builds (python -m build)
+dist/
+build/
+*.egg-info/
+.ipynb_checkpoints/
+# secrets
+.env
+*.pem
+id_*
+!id_*.pub
+# emproc: meshes, model checkpoints, chunked volumes, work folders, local configuration in sub-folders
+*.stl
+*.n5/
+*.pt
+*.pth
+*.ckpt
+work/
+scratch/
+runs/
+config/**/*.local.*
+# lmproc: further vendor formats and FLIM raw exports, run outputs
+*.oib
+*.oif
+*.oif.files/
+*.ptu
+*.sdt
+*.FAILED.ome.tif

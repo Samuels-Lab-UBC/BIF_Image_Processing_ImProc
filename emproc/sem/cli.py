@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.sem.cli -- command line of SEmProc (`python -m emproc.sem`).
+
+Purpose
+    Validate the configuration, then run the requested steps in their fixed order:
+
+        python -m emproc.sem --list-steps
+        python -m emproc.sem --config <pipeline.yaml> --steps catalog,convert,render,analyse,report
+        python -m emproc.sem --config <pipeline.yaml> --steps all
+
+Options
+    --config PATH   YAML configuration (emproc.sem.config; template config/emproc/sem/pipeline.example.yaml)
+    --steps LIST    comma-separated step names or "all" (default "all"); unknown names are refused.
+                    Steps always run in the order catalog, convert, render, analyse, report.
+    --list-steps    print the step names with a one-line description and exit 0
+    --version       print the version and exit
+Behaviour
+    * Every configuration problem (unknown key, placeholder, wrong value, work_dir inside the
+      repository or overlapping a source) and every unknown step name stops the run before any
+      step starts (exit 2).
+    * A step that reports a failed item (returns 1) or raises is reported; the remaining steps
+      still run; the exit code is then 1.
+Exit code
+    0  every requested step succeeded
+    1  at least one item of a step failed
+    2  wrong command line or configuration
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+import traceback
+
+from emproc.sem import __version__
+from emproc.sem.config import ConfigError, load_config
+from emproc.sem.steps import STEP_ORDER, load_step
+from improc import provenance as _prov
+
+
+def step_summary(name: str) -> str:
+    """First line of a step module's docstring, after the '--'."""
+    first = (load_step(name).__doc__ or "").strip().splitlines()[0]
+    return first.split("--", 1)[1].strip() if "--" in first else first
+
+
+def parse_steps(text: str) -> list[str]:
+    """Step names of --steps in the fixed order; ValueError names any unknown step."""
+    if text.strip().lower() == "all":
+        return list(STEP_ORDER)
+    names = [s.strip().lower() for s in text.split(",") if s.strip()]
+    if not names:
+        raise ValueError("no step named in --steps")
+    unknown = [s for s in names if s not in STEP_ORDER]
+    if unknown:
+        raise ValueError(f"unknown step(s) {unknown}; known steps: {', '.join(STEP_ORDER)}")
+    return [s for s in STEP_ORDER if s in names]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """argparse parser of `python -m emproc.sem`."""
+    ap = argparse.ArgumentParser(prog="python -m emproc.sem",
+                                 description="SEmProc: catalogue, convert, render and analyse 2-D SEM micrographs.")
+    ap.add_argument("--config", help="YAML configuration file (outside the repository)")
+    ap.add_argument("--steps", default="all", help='comma-separated step names or "all" (default)')
+    ap.add_argument("--list-steps", action="store_true", help="list the steps and exit")
+    ap.add_argument("--version", action="version", version=f"emproc.sem {__version__}")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point; returns the exit code (see the module header)."""
+    ap = build_parser()
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as err:                      # argparse error -> 2, --help/--version -> 0
+        return int(err.code or 0)
+    if args.list_steps:
+        for name in STEP_ORDER:
+            print(f"{name:<10s} {step_summary(name)}")
+        return 0
+    if not args.config:
+        ap.print_usage(sys.stderr)
+        print("error: --config is required (or use --list-steps)", file=sys.stderr)
+        return 2
+    try:
+        steps = parse_steps(args.steps)
+        cfg = load_config(args.config)
+    except (ConfigError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    cfg.requested_steps = steps
+    cfg.argv = list(sys.argv if argv is None else argv)
+    # Provenance: one run manifest per run (see docs/PROVENANCE.md). Records only what this run
+    # wrote; never alters pixel data or table values.
+    _prov.start_run(args.config)
+    prov_roots = [cfg.work_dir]
+    prov_before = _prov.snapshot_roots(prov_roots)
+    results: list[tuple[str, str]] = []
+    for name in steps:
+        print(f"\n=== step {name} ===")
+        t0 = time.time()
+        try:
+            code = load_step(name).run(cfg)
+        except Exception:                          # report, then go on with the remaining steps
+            traceback.print_exc()
+            code = 1
+        status = "ok" if code == 0 else "FAILED"
+        print(f"--- step {name}: {status}; elapsed {time.time() - t0:.1f} s")
+        results.append((name, status))
+    print("\nsummary: " + ", ".join(f"{n} {r}" for n, r in results))
+    _prov.write_run_manifests(prov_roots, prov_before, "sem", ",".join(steps))
+    return 1 if any(r == "FAILED" for _n, r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

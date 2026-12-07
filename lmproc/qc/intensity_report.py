@@ -1,0 +1,505 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.qc.intensity_report -- consistency checks of the intensity tables and INTENSITY_METHODS.md (step intensity-report).
+
+Purpose
+    1. Consistency checks of the tables written by intensity-metrics and intensity-flags
+       (hard failures stop the step with exit code 1; the results are written to qa_checks.json). Among the hard
+       checks: no mismatch with lmproc, no row of the lmproc statistics left uncompared (verification_rows_not_compared
+       empty) and every item processed by intensity-metrics compared (verification_n_items_compared equal to
+       verification_n_items_done). consolidate, review-select, avg-thumbnails and avg-build refuse to run on tables
+       whose qa_checks.json lists a failed hard check.
+    2. Write INTENSITY_METHODS.md: definitions, formulas, limits, and a results section whose every
+       number is read back from the output files at run time (no number is typed by hand).
+    3. Copy the three modules next to the outputs so the folder is self-contained.
+Inputs
+    <qc>/04_control_assignment.csv; every table of <out> written by intensity-metrics and intensity-flags
+Outputs (in <out>, default <qc>/intensity)
+    qa_checks.json, INTENSITY_METHODS.md, report_key_numbers.json, copies of intensity_metrics.py,
+    intensity_flags.py, intensity_report.py
+Parameters
+    --qc DIR (required), --out DIR, --config YAML (vocabulary.reference_classes)
+How to run (after intensity-metrics and intensity-flags)
+    python -m lmproc.qc intensity-report --qc <qc folder> [--config <yaml>]
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+
+import pandas as pd
+
+AUTHOR = "Reilly Perovich, ORCID 0009-0002-2767-9060 (https://orcid.org/0009-0002-2767-9060)"
+FLAGS = ["above control", "candidate", "not above control", "not assessable"]
+
+
+def md_table(df: pd.DataFrame, floatfmt: str = "{:.3g}") -> str:
+    """Minimal GitHub-markdown table (no external dependency)."""
+    def cell(v):
+        if isinstance(v, float):
+            return "" if pd.isna(v) else floatfmt.format(v)
+        return "" if v is None else str(v).replace("|", "/")
+    head = "| " + " | ".join(str(c) for c in df.columns) + " |"
+    sep = "|" + "|".join("---" for _ in df.columns) + "|"
+    body = ["| " + " | ".join(cell(v) for v in row) + " |" for row in df.itertuples(index=False)]
+    return "\n".join([head, sep] + body)
+
+
+def crosstab(df, row, col=("flag", FLAGS)):
+    c, order = col
+    t = pd.crosstab(df[row].fillna("(none)"), df[c]).reindex(columns=order, fill_value=0)
+    t["total"] = t.sum(axis=1)
+    return t.reset_index()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m lmproc.qc intensity-report", description="Checks of the intensity tables and INTENSITY_METHODS.md.")
+    ap.add_argument("--qc", required=True, help="QC folder with table 04")
+    ap.add_argument("--out", default=None, help="folder of the intensity tables (default <qc>/intensity)")
+    ap.add_argument("--config", default=None, help="YAML configuration (lmproc.qc.config)")
+    a = ap.parse_args(argv)
+    from lmproc.qc.config import load_config
+    cfg = load_config(a.config)
+    out = a.out or os.path.join(a.qc, "intensity")
+    from lmproc.qc.guards import refuse_inside_repository
+    refuse_inside_repository({"--out" if a.out else "--qc (output <qc>/intensity)": out})
+    from lmproc.qc.schema import ID_DTYPES                       # item ids are text
+    rd = lambda f, **k: pd.read_csv(os.path.join(out, f), **{"dtype": ID_DTYPES, **k})
+    ca = pd.read_csv(os.path.join(a.qc, "04_control_assignment.csv"), dtype=ID_DTYPES)
+    fl, thr, thr_r = rd("intensity_flags.csv"), rd("thresholds.csv"), rd("thresholds_ratio.csv")
+    met, rat, msk = rd("per_image_channel_metrics.csv"), rd("per_image_channel_ratios.csv"), rd("per_image_mask.csv")
+    sens, ssum = rd("sensitivity.csv"), rd("sensitivity_summary.csv")
+    loo, lsum = rd("reference_leave_one_out.csv"), rd("reference_leave_one_out_summary.csv")
+    oc, prov = rd("operating_characteristics_by_definition.csv"), rd("provenance_collision_items.csv")
+    with open(os.path.join(out, "verification_summary.json"), encoding="utf8") as fh:
+        vs = json.load(fh)
+    fli = fl.set_index("item_id")
+
+    # ------------------------------------------------------------------------------------------
+    # 1. consistency checks
+    # ------------------------------------------------------------------------------------------
+    qa = {}
+    qa["flags_rows"] = int(len(fl))
+    qa["flags_item_ids_equal_catalogue"] = bool(set(fl["item_id"]) == set(ca["item_id"]) and fl["item_id"].is_unique)
+    qa["flag_values_valid"] = bool(fl["flag"].isin(FLAGS).all())
+    qa["n_above_control_outside_tiers_ABC"] = int(((fl["flag"] == "above control") & ~fl["tier"].isin(["A", "B", "C"])).sum())
+    qa["n_above_control_with_cap_candidate"] = int(((fl["flag"] == "above control") & (fl["flag_cap"] != "above control")).sum())
+    inh = fl[fl["inherited_from"].notna()]
+    qa["n_inherited"] = int(len(inh))
+    qa["n_inherited_flag_differs_from_parent"] = int(sum(fli.loc[r.inherited_from, "flag"] != r.flag for r in inh.itertuples()))
+    der = ca[ca["parent_item"].isin(ca["item_id"])]
+    qa["n_derived_with_parent_in_catalogue"] = int(len(der))
+    qa["n_derived_with_parent_not_inheriting"] = int((~der["item_id"].isin(inh["item_id"])).sum())
+    refs_used = set(i for s in fl["control_items_used"].dropna() for i in str(s).split(";") if i)
+    ref_classes = tuple(cfg["vocabulary"]["reference_classes"])
+    qa["n_distinct_reference_images_used"] = len(refs_used)
+    qa["n_used_references_not_of_reference_class"] = int((~ca.set_index("item_id").loc[sorted(refs_used), "reference_class"].isin(ref_classes)).sum())
+    assigned = {r.item_id: set(str(r.control_items).split(";")) if pd.notna(r.control_items) else set() for r in ca.itertuples()}
+    qa["n_items_using_reference_not_assigned"] = int(sum(
+        not set(str(r.control_items_used).split(";")) <= assigned[r.inherited_from if pd.notna(r.inherited_from) else r.item_id]
+        for r in fl[fl["control_items_used"].notna()].itertuples()))
+    qa["n_positive_controls_used_as_reference"] = int(ca.set_index("item_id").loc[sorted(refs_used), "reference_class"].astype(str).str.startswith("positive").sum())
+    qa["n_items_metrics"] = int(met["item_id"].nunique())
+    qa["n_items_converted"] = int((~ca["assessability"].astype(str).str.contains("not converted")).sum())
+    qa["n_items_in_mask_table"] = int(len(msk))
+    qa["verification_max_abs_dev"] = vs["max_abs_dev_overall"]
+    qa["verification_n_mismatch"] = vs["n_mismatch"]
+    qa["step1_errors"] = vs["n_errors"]
+    # rows of the lmproc statistics that were never compared, and processed items of which nothing was compared
+    qa["verification_rows_not_compared"] = vs.get("other_status")
+    qa["verification_n_items_done"] = vs.get("n_items_done")
+    qa["verification_n_items_compared"] = vs.get("n_items_compared")
+    qa["n_assessed_with_n_control_lt3"] = int((fl.loc[fl["flag"] != "not assessable", "n_control"] < 3).sum())
+    qa["n_assessed_without_bound_note"] = int(fl.loc[fl["flag"] != "not assessable", "bound_note"].isna().sum())
+    hard = dict(flags_rows=len(ca), flags_item_ids_equal_catalogue=True, flag_values_valid=True, n_above_control_outside_tiers_ABC=0,
+                n_above_control_with_cap_candidate=0, n_inherited_flag_differs_from_parent=0, n_derived_with_parent_not_inheriting=0,
+                n_used_references_not_of_reference_class=0, n_items_using_reference_not_assigned=0,
+                n_positive_controls_used_as_reference=0, n_items_in_mask_table=qa["n_items_converted"],
+                verification_n_mismatch=0, step1_errors=0, n_assessed_without_bound_note=0,
+                verification_rows_not_compared={}, verification_n_items_compared=qa["verification_n_items_done"])
+    failed = {k: (qa[k], v) for k, v in hard.items() if qa[k] != v}
+    qa["hard_checks_failed"] = {k: list(map(str, v)) for k, v in failed.items()}
+    with open(os.path.join(out, "qa_checks.json"), "w", encoding="utf8") as fh:
+        json.dump(qa, fh, indent=1, default=str)
+    print(json.dumps(qa, indent=1, default=str))
+    if failed:
+        raise SystemExit(f"QA FAILED: {failed}")
+
+    # ------------------------------------------------------------------------------------------
+    # 2. numbers for the results section (all read back from the files)
+    # ------------------------------------------------------------------------------------------
+    fc = fl["flag"].value_counts().reindex(FLAGS, fill_value=0)
+    ind = fl[fl["independent_observation"]]
+    fci = ind["flag"].value_counts().reindex(FLAGS, fill_value=0)
+    pos = fl[fl["item_role"] == "positive control"]
+    posc = pos["flag"].value_counts().reindex(FLAGS, fill_value=0)
+    m2 = msk[msk["n_fl_channels"] > 0]
+    mflag = m2["mask_flag"].astype(object).fillna("(no flag)").value_counts().rename_axis("mask flag").reset_index(name="n images")
+    na = fl[fl["flag"] == "not assessable"].copy()
+    na["reason_class"] = (na["reason"].str.replace(r"^inherited from parent [^:]+: ", "", regex=True)
+                          .str.replace(r"\(none: .*\)", "", regex=True).str.replace(r"no usable reference \(.*", "no usable reference", regex=True)
+                          .str.slice(0, 140))
+    na_t = na["reason_class"].value_counts().rename_axis("reason").reset_index(name="n items")
+    ev_t = (fl[fl["flag"] != "not assessable"].assign(reason=lambda d: d["reason"].str.replace(r"^inherited from parent [^:]+: ", "", regex=True))
+            .groupby(["flag", "reason"]).size().reset_index(name="n items"))
+    absmet_ratio_not = int(fl["reason"].astype(str).str.contains("ratio within the reference range; absolute criteria met").sum())
+    excl = (fl["references_excluded"].dropna().astype(str).str.split("; ").explode().str.replace(r"^[^:;]+: ", "", regex=True)
+            .str.replace(r" \(.*\)", "", regex=True).value_counts().rename_axis("exclusion").reset_index(name="n item x reference exclusions"))
+    stab = pd.crosstab(fl["flag"], fl["stability"]).reindex(FLAGS).reset_index()
+    stab_e = pd.crosstab(fl["flag"], fl["stability_extended"]).reindex(FLAGS).reset_index()
+    tiers = thr.groupby(["tier", "flag_cap", "signal_units"]).agg(n_groups=("group_id", "size"), n_groups_n_control_lt3=("n_control", lambda s: int((s < 3).sum())),
+                                                                 n_control_min=("n_control", "min"), n_control_median=("n_control", "median"),
+                                                                 n_control_max=("n_control", "max"), n_items=("n_items_in_group", "sum")).reset_index()
+    cls = fl[fl["comparison_class"].notna()].groupby(["comparison_class", "like_for_like_geometry"]).size().reset_index(name="n items")
+    ver_stat = pd.DataFrame([dict(statistic=k, max_abs_deviation=v) for k, v in vs["max_abs_dev_per_statistic"].items()])
+    n_sat_items = int(fl["notes"].astype(str).str.contains("saturated").sum())
+    multi = met[met["n_planes"] > 1].drop_duplicates("item_id")
+    n_orphan = int((ca["parent_item"].notna() & ~ca["parent_item"].isin(ca["item_id"])).sum())
+    n_multi = int(ca["expected_channels"].astype(str).str.contains(";").sum())
+    # the verification sentence of the methods text is written from these counts, never stronger than they are
+    not_compared_txt = ", ".join(f"{k}: {v}" for k, v in (vs.get("other_status") or {}).items()) or "none"
+    key = dict(n_catalogue=len(ca), n_converted=qa["n_items_converted"], n_with_fl=qa["n_items_metrics"],
+               flag_counts=fc.to_dict(), flag_counts_independent=fci.to_dict(), positive_controls=posc.to_dict(),
+               n_groups=len(thr), n_groups_lt3=int((thr["n_control"] < 3).sum()), absolute_met_ratio_not=absmet_ratio_not)
+
+    # ------------------------------------------------------------------------------------------
+    # 3. INTENSITY_METHODS.md
+    # ------------------------------------------------------------------------------------------
+    T = []
+    w = T.append
+    w(f"""# Intensity flags: does the treatment channel carry signal above the autofluorescence of the assigned reference images?
+
+**Credit:** {AUTHOR}.
+**Generated:** {time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())} by `python -m lmproc.qc intensity-report` (every number in section 9 is read back from the output files at run time).
+**Steps:** intensity-metrics (metrics), intensity-flags (thresholds, flags, sensitivity), intensity-report (checks, this document).
+
+This document describes what was computed and how. It does not interpret biology: a flag states only whether the pixel
+data of the expected channel exceed the assigned reference images under the stated rules.
+
+## 1. How to re-run
+
+Conda environment `lmproc` (python 3.11; numpy, pandas, scipy, tifffile), from the ImProc repository root. Threads only (process pools can be refused in sandboxed sessions).
+
+```
+python -m lmproc.qc intensity-metrics --qc <qc folder> --workers 11   # last run: {vs['seconds']/60:.0f} min for {vs['n_items_done']} OME-TIFFs; resumable (_cache); --force recomputes
+python -m lmproc.qc intensity-flags   --qc <qc folder> --config <yaml>
+python -m lmproc.qc intensity-report  --qc <qc folder> --config <yaml>   # checks + this document
+```
+
+Inputs (read-only): `04_control_assignment.csv`, `03_acquisition_settings_per_channel.csv`, `01_sheet_catalogue_reconciliation.csv` (input tables,
+see docs/lmproc/qc/INPUT_SCHEMA.md of ImProc), the lmproc `<image>__intensity_stats.csv` of every item, and the OME-TIFFs. Raw data and existing lmproc
+outputs are never modified; all outputs are new files in `<qc>/intensity`. Memory: every worker holds one whole stack (all planes of
+a channel); with many workers and large stacks the peak is high, so use fewer workers on a smaller machine.
+
+## 2. Output files
+
+| file | content |
+|---|---|
+| `per_image_channel_metrics.csv` | one row per item x fluorescence channel x population (`all_voxels`, `mip`) |
+| `per_image_channel_ratios.csv` | one row per item x population x ordered pair of fluorescence channels |
+| `per_image_mask.csv` | one row per converted item: tissue-mask diagnostics |
+| `verification_vs_intensity_stats.csv`, `verification_summary.json` | comparison of the recomputed raw statistics with lmproc |
+| `provenance_collision_items.csv` | items not converted because of an output-name collision: which raw file the surviving OME-TIFF comes from |
+| `thresholds.csv` | one row per comparison group x expected channel: tier, n_control, reference items, every threshold |
+| `thresholds_ratio.csv` | one row per comparison group x expected channel x other channel: reference ratio range |
+| `intensity_flags.csv` | exactly one row per catalogue item ({len(fl)} rows) |
+| `sensitivity.csv`, `sensitivity_summary.csv` | flag of every item under every alternative definition |
+| `reference_leave_one_out.csv`, `reference_leave_one_out_summary.csv` | each reference image tested against the other references of its group |
+| `operating_characteristics_by_definition.csv` | per definition: leave-one-out outcome, positive controls flagged, treated items per class |
+| `flag_counts.json`, `qa_checks.json` | counts read back from `intensity_flags.csv`; consistency checks |
+| `_cache/<item>.json`, `_cache/<item>.npz` | per-item results and exact integer histograms (in mask and whole frame) |
+
+Main columns of `intensity_flags.csv`: `flag`; `stability` (four required alternative families) and `stability_extended` (plus three
+extra alternatives); `reason`; `tier`, `flag_cap` (highest class the tier permits), `comparison_class`, `like_for_like_geometry`;
+`n_control_assigned`, `n_control` (references actually used), `control_items_used`, `references_excluded`, `bound_note`; `group_id`
+(key into `thresholds.csv`); `expected_channel`, `expected_channel_name`, `per_expected_channel_flags`; `population_item`,
+`population_reference`, `signal_units`; criterion c1: `item_mask_bgsub_mean`, `ctrl_max_mask_bgsub_mean`, `c1_fold_over_ctrl_max`,
+`c1_mean_above_ctrl`; criterion c2: `ctrl_pooled_p99_9`, `item_fraction_above_p99_9`, `ctrl_max_fraction_above_p99_9`,
+`c2_pixel_fraction_above_ctrl`; `absolute_criteria_met`; criterion c3: `ratio_n_other_channels_tested`, `ratio_n_above_ctrl`,
+`ratio_min_fold_over_ctrl_max`, `ratio_max_fold_over_ctrl_max`, `ratio_comparison_level`, `ratio_n_control_min`, `ratio_detail`,
+`c3_ratio_above_ctrl`; `inherited_from`, `own_flag` (what a derived image would get on its own); `alt_*` (flag under each
+alternative, or "not applicable"); `alternatives_changing_flag`; `loo_*` (reference images: leave-one-out tests and outcomes);
+`mask_fraction`, `mask_flag`, `phase1_assessability`, `notes`, `credit`. In `signal_units` "counts" means grey values above background.
+
+## 3. Step 1: per-image, per-channel metrics
+
+**Scope.** {qa['n_items_converted']} of {len(ca)} catalogue items have an OME-TIFF and were all processed ({vs['n_errors']} errors); the {len(ca) - qa['n_items_converted']} remaining items were not
+converted and are flagged "not assessable". No image and no pixel was sub-sampled: every plane of
+every channel was read; all percentiles come from one-bin-per-grey-value integer histograms (data are uint8 or uint16).
+{qa['n_items_metrics']} items have at least one classified fluorescence channel (`em_class` blue, cyan, green, yellow, red, farred in input
+table 03); {qa['n_items_converted'] - qa['n_items_metrics']} have none (RGB brightfield, transmitted light only, or unnamed channels). Transmitted-light, RGB and FLIM auxiliary
+channels get no metrics; their raw statistics were still recomputed for the verification.
+
+**Populations.** `all_voxels` = every pixel of every Z plane and time point; `mip` = maximum-intensity projection over Z and T (the
+projection lmproc uses). For a single plane both are identical. {len(multi)} items with fluorescence channels have more than one plane.
+
+**Background (lmproc definition, recomputed and verified).** Camera, integrating and unknown detectors: the 1st percentile
+(inverted-CDF, i.e. an actual grey value) of the MIP over Z and T of that channel. Photon-counting detectors: constant 0. For
+deconvolved data lmproc notes that the same number is an intensity floor, not a camera offset. The detector class is taken from
+the lmproc statistics file. Columns `*_bgsub_*` use this value.
+*Population-consistent background.* The lmproc value is a MIP percentile. For the all-voxel population of Z stacks and time series it
+over-subtracts (the MIP holds the maximum of the noise over the planes), which makes all-voxel means of dim channels negative.
+The column `background_population` therefore applies the same rule to the population analysed: equal to the lmproc background for
+the `mip` population and for single planes, and the 1st percentile of all voxels (0 for photon counting) for the `all_voxels`
+population of multi-plane images. Columns `*_popbg_*` use it. The flagging step uses the population-consistent background; for the
+`mip` population and single planes this is exactly the lmproc background.
+
+**Tissue mask (one per image).** S = sum over the classified fluorescence channels of max(MIP_c - background_c, 0); S is smoothed with a
+Gaussian (sigma = 1 pixel); mask = log(1 + S) > Otsu threshold of log(1 + S) (256 bins). For the all-voxel population the 2-D mask
+is applied to every plane. Justification: (a) the mask is defined once per image from all fluorescence channels, not from the expected
+channel, so the same pixels are used for every channel and every ratio, in treated and reference images alike; (b) the logarithm keeps
+dim tissue in the mask when one structure is very bright (a linear Otsu threshold then selects only the brightest objects; lmproc flags
+its own per-channel linear Otsu mask as below 0.1 % of the frame for part of the channels); (c) light smoothing suppresses single-pixel shot noise in
+low-count photon-counting data. Limits: the mask is a signal mask, not an anatomical segmentation. Where tissue fills the frame it
+selects the brighter part of the tissue; it depends on all channels, including the expected one. Whole-frame statistics
+(`bgsub_mean_image`, `bgsub_p99_image`, `bgsub_p99_9_image`) are reported beside the in-mask ones, and the sensitivity analysis repeats
+the flagging without any mask. Mask diagnostics: `mask_fraction`, `mask_eta` (Otsu separability), `mask_flag` ("mask fails: < 0.1 % of
+the frame", "mask covers > 95 % of the frame", "weak separation: Otsu eta < 0.5"). A mask below 0.1 % of the frame is treated as failed
+(image not assessable, never used as reference).
+
+**Per channel and population.** Raw n, min, max, mean, median, p99, p99.9; saturation value (dtype maximum, or 2^SignificantBits - 1) and
+saturated fraction (value >= saturation value) for the whole frame and inside the mask; in-mask background-subtracted mean, median, p99,
+p99.9 and SD; whole-frame background-subtracted mean, p99, p99.9; exposure time and in-mask counts per second where the exposure is
+recorded (camera systems).
+
+**Channel ratios.** For every ordered pair of fluorescence channels of an image and both populations: ratio of the in-mask
+background-subtracted means, and the median over mask pixels of the pixel-wise ratio (num - bg_num) / (den - bg_den), using only pixels
+whose denominator is positive (`pixel_ratio_valid_fraction` gives their share). A ratio of means is empty when the denominator mean is
+not positive. Both background definitions are given (`*_popbg` columns).
+
+**Verification against lmproc.** {vs['n_items_compared']} of the {vs['n_items_done']} items processed were compared with their
+`__intensity_stats.csv`, (item, channel, population) row by row; rows that could not be compared: {not_compared_txt}.
+{vs['n_comparisons']} comparisons (n_pixels, min, max, mean, median, sd, saturated_n, background, mip_p1, and the
+percentiles 0.1 to 99.99). Maximum absolute deviation {vs['max_abs_dev_overall']}; mismatches: {vs['n_mismatch']}.
+
+**Provenance of output-name collisions** ({len(prov)} items). Each OME-TIFF listed here shares its sanitised output name with a second raw acquisition
+that was not converted. The conversion JSON `source`, the plane SHA-256 list of that JSON recomputed from the OME-TIFF, and
+the raw path stored in the OME-XML agree:
+
+{md_table(prov[['item_id', 'colliding_item_not_converted', 'conversion_json_source', 'tif_plane_sha256_equal_conversion_json', 'ome_xml_contains_source_path', 'source_is_item_raw', 'source_is_colliding_raw']])}
+
+## 4. Step 2: comparison sets
+
+**References.** Only the `control_items` assigned in input table 04 are used, and only for the item they were assigned to. Positive-control
+images are never references. A reference is dropped for a comparison when (a) its tissue mask failed, (b) it is saturated in the
+matched channel in at least 0.1 % of the pixels analysed (its p99.9 is then the saturation value), or (c) it is raw and the item is
+deconvolved (or the reverse). `n_control_assigned` is the number in table 04; `n_control` is the number actually used and is printed beside
+every threshold.
+
+**Like with like.** Each image has a comparison class: `plane` (raw, one Z plane; time series are pooled frames), `stack` (raw, Z > 1),
+`projection` (cellSens maximum Z projection of a raw stack), `deconvolved` (deconvolved stack, or a projection of one).
+
+| item | references used | population |
+|---|---|---|
+| plane | reference planes | all voxels (= the plane; all frames of a time series) |
+| stack | reference stacks | MIP (alternative: all voxels) |
+| projection | reference stacks | the projection versus the MIP of the reference stacks |
+| deconvolved | deconvolved references only | never compared with raw |
+
+When no assigned reference has the required geometry (a stack item with only plane references, or the reverse), no absolute criterion
+is evaluated; only the channel ratio is compared, on the 2-D MIP image of both sides (a plane is its own MIP), and the flag can be at
+most "candidate". Number of Z planes, zoom, pixel size and binning are not part of the settings signature (limits, section 10).
+
+**Channel matching.** The expected channel of the item is located in each reference by the signature of input table 03: `sig_strict` (tiers A, B, C),
+`sig_relaxed` (A-, B-, C-), emission class (D). Other channels are matched at the best available level (strict, relaxed, class).
+
+## 5. Step 2: criteria
+
+Let E be the expected channel, x the in-mask background-subtracted value.
+
+* **c1 (image level).** mean_mask(x_E) of the item > upper bound of the per-image mean_mask(x_E) of the references. Primary bound: the control maximum.
+* **c2 (pixel level).** T = p99.9 of the pooled in-mask pixels of all references (exact, from summed histograms; every reference pixel has
+  equal weight). f = fraction of mask pixels with x_E > T. Criterion: f(item) > largest f of any single reference image.
+* **absolute evidence** = c1 AND c2.
+* **c3 (ratio).** For each other fluorescence channel O of the item (excluding the other expected channels and the table-04
+  `secondary_channels`, in which the same fluorophore also emits): R = mean_mask(x_E) / mean_mask(x_O). Criterion: R(item) > R of every
+  reference (fold = R(item) / max R(reference) > 1) for EVERY evaluable other channel. Where the exposure times of both channels are
+  recorded on both sides the ratio is formed from counts per second (identical to the raw ratio when exposures are equal). Comparison
+  level of a pair: "matched" (both channels strictly matched), "exposure-normalised", or "raw, settings differ". In tiers A, B, C pairs
+  at the level "raw, settings differ" are not used. A pair is not evaluable when the item's denominator mean is not positive; a reference
+  does not contribute to a pair when its ratio is not positive or its other channel is saturated.
+
+**What each tier permits.**
+
+| tier | absolute criteria | ratio | highest flag |
+|---|---|---|---|
+| A, B, C (settings matched) with like-for-like geometry | yes, in counts above background | yes | above control |
+| A-, B-, C- (same channel and objective, settings differ) | only on camera systems with recorded exposure on both sides: counts per second above background, labelled "exposure-normalised" | yes | candidate |
+| D (settings differ) | no | yes | candidate |
+| any tier without a like-for-like reference geometry | no | yes (MIP image) | candidate |
+
+**Decision.**
+
+| ratio c3 | absolute evidence | flag |
+|---|---|---|
+| evaluated, not met | any | not above control |
+| met | met, settings matched | above control |
+| met | met on exposure-normalised signal | candidate |
+| met | not met, or not permitted | candidate (evidence only from ratio) |
+| not evaluable | met, settings matched | above control (noted) |
+| not evaluable | met on exposure-normalised signal | candidate |
+| not evaluable | not met | not above control |
+| not evaluable | not permitted | not assessable |
+
+An image whose absolute criteria are met but whose ratio is inside the reference range is "not above control" under the primary
+definition; the column `absolute_criteria_met` and the alternative `alt_without_ratio` identify these images, and they are marked
+"borderline". With several expected channels ({n_multi} items) each is evaluated and the item takes the highest class.
+
+**n_control.** `bound_note` states for every assessed item that the bound is the control maximum of n reference images; with n < 3 it says
+explicitly that this is a control maximum, not a statistical limit. No distributional limit is claimed for any n.
+
+**Derived images.** A cellSens projection or deconvolved copy whose parent is in the catalogue inherits the flag of its parent
+(`inherited_from`); its own evaluation is kept in `own_flag` for information. Derived images are never counted as observations
+(`independent_observation` = False).
+
+**Not assessable (reason given).** Not converted; no fluorescence channel; empty frame (table 04) or failed tissue mask; treatment
+unresolved; channels unnamed; reference image (no expected fluorophore channel; its leave-one-out result is in the `loo_*` columns);
+expected channel not acquired; no reference; no deconvolved reference; saturated reference; no criterion evaluable.
+
+## 6. Leave-one-out check of the reference images
+
+For every comparison group, each reference image is evaluated against the remaining references of the group with exactly the rules of
+the group (same tier, expected channel, population, units). A group with one reference cannot be tested. The share of reference images
+flagged is an empirical false-positive rate of the rule in that group structure; with one remaining reference the probability that a
+reference exceeds "the control maximum" is one half per criterion by construction, so small groups dominate the false positives.
+
+## 7. Positive controls
+
+Images of the class "positive control (never used as background)" are evaluated like treated images and never used as references.
+The number flagged is the sensitivity benchmark (section 9).
+
+## 8. Step 3: alternative definitions
+
+| name | change from the primary definition | applicable to | family |
+|---|---|---|---|
+| `alt_bound_log_mean3sd` | upper bound = exp(mean + 3 SD of ln x) instead of the control maximum, for c1, c2 (fractions, when all > 0) and c3 | n_control >= 3 (with fewer the bound stays the control maximum) | required |
+| `alt_pixel_p99` | pooled reference p99 instead of p99.9 in c2 | items with an absolute criterion | required |
+| `alt_without_ratio` | c3 not used: flag from the absolute criteria alone | items with both absolute and ratio criteria | required |
+| `alt_all_voxels` | all-voxel population instead of the MIP | stacks with like-for-like references | required |
+| `alt_ratio_any` | c3 met when the ratio exceeds the references for ANY other channel instead of every one | items with more than one other channel | extra |
+| `alt_whole_frame` | no tissue mask: whole-frame mean, whole-frame pixels, whole-frame ratio | all assessed items | extra |
+| `alt_ratio_pixel_median` | c3 on the median pixel-wise ratio instead of the ratio of means | items with a ratio criterion | extra |
+
+`stability` = "borderline" when the flag changes under any applicable required alternative, "stable" when it does not, "not tested"
+when no required alternative applies. `stability_extended` also uses the three extra alternatives. An alternative under which an item
+cannot be evaluated makes no statement and is not counted as a change. Derived images take the stability of their parent.
+
+## 9. Results (read back from the output files)
+
+**Flags, all {len(fl)} catalogue items:** {', '.join(f'{k}: {int(v)}' for k, v in fc.items())}.
+**Independent observations only ({len(ind)} items):** {', '.join(f'{k}: {int(v)}' for k, v in fci.items())}.
+Items inheriting the flag of a parent: {qa['n_inherited']}. Comparison groups: {len(thr)}, of which {int((thr['n_control'] < 3).sum())} have n_control < 3;
+{qa['n_assessed_with_n_control_lt3']} of the {int((fl['flag'] != 'not assessable').sum())} assessed items rest on fewer than 3 reference images.
+Images with absolute criteria met but ratio inside the reference range (flag "not above control"): {absmet_ratio_not}.
+Assessed items whose expected channel contains saturated pixels (signal is a lower bound): {n_sat_items}.
+
+**Positive controls ({len(pos)} images):** {', '.join(f'{k}: {int(v)}' for k, v in posc.items())}.
+
+Flags by treatment:
+
+{md_table(crosstab(fl, 'treatment'))}
+
+Flags by control tier (tier of the evaluation used; "(none)" = no tier):
+
+{md_table(crosstab(fl, 'tier'))}
+
+Evidence pattern of the assessed items:
+
+{md_table(ev_t)}
+
+Reasons for "not assessable":
+
+{md_table(na_t)}
+
+Comparison groups by tier:
+
+{md_table(tiers)}
+
+Comparison class of the evaluated items:
+
+{md_table(cls)}
+
+Reference exclusions (item x reference):
+
+{md_table(excl) if len(excl) else 'none'}
+
+Tissue mask flags ({len(m2)} images with fluorescence channels; mask fraction median {m2['mask_fraction'].median():.3f}, 5th percentile {m2['mask_fraction'].quantile(0.05):.3f}, 95th percentile {m2['mask_fraction'].quantile(0.95):.3f}):
+
+{md_table(mflag)}
+
+Leave-one-out of the reference images (rates over evaluable tests):
+
+{md_table(lsum.drop(columns=[c for c in ('rate_c1', 'rate_c2', 'rate_c3') if c in lsum]))}
+
+Stability (required alternatives):
+
+{md_table(stab)}
+
+Stability (required and extra alternatives):
+
+{md_table(stab_e)}
+
+Flag changes per alternative:
+
+{md_table(ssum)}
+
+Operating characteristics of each definition (leave-one-out of references = false-positive side; positive controls = sensitivity side):
+
+{md_table(oc.drop(columns=['required_family']).set_index('definition').T.reset_index().rename(columns={'index': 'quantity'}))}
+
+Verification against lmproc, maximum absolute deviation per statistic:
+
+{md_table(ver_stat)}
+
+## 10. Limits
+
+1. **cellSens metadata.** Laser power and camera gain are not recorded in the cellSens `.vsi` metadata. For SpinSR and widefield images
+   "settings matched" therefore means same channel name, objective, bit depth and exposure time only. Exposure normalisation (counts per
+   second) assumes a linear camera response and equal illumination power and gain; it is used only in tiers A-, B-, C- and yields at most "candidate".
+2. **Small reference sets.** Most groups have very few reference images. A control maximum of one or two images is not a statistical limit;
+   the leave-one-out table quantifies how often a reference image itself exceeds the others.
+3. **Tier D and other unmatched comparisons.** Ratios formed under different laser power, gain or detection bands are dominated by the
+   settings. With heterogeneous reference sets the reference ratio range is wide and the "every other channel" rule rarely passes
+   (see the positive controls and `alt_ratio_any`).
+4. **Tissue mask.** Signal-based, not anatomical (section 3). Field content (how much tissue, which tissue) differs between images and is not controlled.
+5. **Geometry.** Number of Z planes, Z range, zoom, pixel size and binning are not part of the signatures of table 03. A MIP grows with the
+   number of planes; all-voxel means fall with out-of-focus planes. Stack-with-stack comparisons do not correct for different depths.
+6. **Background.** The lmproc background is an image percentile, not a measured dark level; in a frame without empty background it is
+   tissue signal, and the background-subtracted signal is then under-estimated. For deconvolved data it is an intensity floor.
+7. **Saturation.** A saturated item is still evaluated (its signal is a lower bound, noted); a saturated reference is excluded.
+8. **8-bit photon-counting data.** Grey values are few; ties at the pooled p99.9 can make the largest reference fraction above it small.
+9. **Ratios.** Other channels are not guaranteed to be free of the treatment's signal (bleed-through) beyond the table-04 `secondary_channels`;
+   a second fluorophore or stain in another channel changes the ratio in either direction.
+10. **Time series** (Z = 1, T > 1) are treated as planes with all frames pooled; bleaching and movement are not modelled.
+11. **Inheritance** follows `parent_item` only; {n_orphan} derived images whose parent is not in the catalogue are evaluated on their own.
+
+## 11. Choices that need confirmation by the person responsible for the data
+
+* c1 uses the in-mask mean (image-level signal). Sparse signal in few cells moves the mean little; it is then visible only in c2.
+* c3 requires the ratio to exceed the references for every evaluable other channel (primary). The alternative "any other channel" is
+  delivered per item (`alt_ratio_any`) with its leave-one-out false-positive count and its positive-control count (section 9).
+* Absolute evidence without ratio support is "not above control" plus "borderline", following the pre-specified rule
+  ("exceeds both and its channel ratio departs from the control ratio").
+* Reference images receive the flag "not assessable" (no expected channel) with their leave-one-out result in separate columns.
+""")
+    with open(os.path.join(out, "INTENSITY_METHODS.md"), "w", encoding="utf8") as fh:
+        fh.write("\n".join(T))
+    here = os.path.dirname(os.path.abspath(__file__))
+    for f in ("intensity_metrics.py", "intensity_flags.py", "intensity_report.py"):
+        src = os.path.join(here, f)
+        if os.path.exists(src) and os.path.abspath(src) != os.path.abspath(os.path.join(out, f)):
+            shutil.copy2(src, os.path.join(out, f))
+    with open(os.path.join(out, "report_key_numbers.json"), "w", encoding="utf8") as fh:
+        json.dump(key, fh, indent=1, default=str)
+    print("wrote INTENSITY_METHODS.md")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

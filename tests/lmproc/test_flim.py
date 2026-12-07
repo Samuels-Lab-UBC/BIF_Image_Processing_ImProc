@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+Synthetic ground-truth tests for lmproc.flim (no microscopy data needed).
+
+Run from the repository root in conda env `lmproc` (stdlib unittest, as the
+other lmproc tests):
+    python -m unittest discover -s tests/lmproc -p test_flim.py -v
+    python -m unittest discover -s tests/lmproc -v      (all lmproc tests)
+Decays are simulated by Monte Carlo photon arrival times (independent of the
+fitted model): pulse at t0 + Gaussian jitter (sigma) + exponential delay,
+folded modulo the 12.5 ns period (so incomplete decays from earlier pulses pile
+up exactly as on the instrument), histogrammed into 128 bins of 96.97 ps
+(the Stellaris TCSPC grid; photons in the last 0.09 ns of the period are lost,
+as in the LAS X histograms), plus Poisson background.
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import math
+import os
+import xml.etree.ElementTree as ET
+
+import pathlib
+import tempfile
+import unittest
+
+import sys
+
+import numpy as np
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, REPO)
+from lmproc import flim as F  # noqa: E402
+
+STEP = 9.696969697e-11
+T = 12.5e-9
+NB = 128
+TC = (np.arange(NB) + 0.5) * STEP
+FREQ = 80e6
+
+
+def simulate(taus, fracs, n=1_000_000, t0=1.6e-9, sigma=0.08e-9, bg=5.0, seed=1, tau_irf=None):
+    """fracs = photon (intensity) fractions of the components. tau_irf: add a
+    one-sided exponential IRF tail (EMG IRF) of this time constant (s)."""
+    rng = np.random.default_rng(seed)
+    comp = rng.choice(len(taus), size=n, p=fracs)
+    t = t0 + rng.normal(0, sigma, n) + rng.exponential(np.asarray(taus)[comp])
+    if tau_irf:
+        t = t + rng.exponential(tau_irf, n)
+    h, _ = np.histogram(np.mod(t, T), bins=NB, range=(0, NB * STEP))
+    return (h + rng.poisson(bg, NB)).astype(float)
+
+
+def fc(**kw):
+    f = F.settings({})["fit"]
+    f.update(kw)
+    return f
+
+
+def _defaults_match_yaml():
+    import yaml
+    y = yaml.safe_load(open(os.path.join(REPO, "config", "lmproc", "blocks", "flim.yaml"), encoding="utf-8"))["flim"]
+    d = F.DEFAULTS
+
+    def same(a, b, path=""):
+        assert set(a) == set(b), f"keys differ at {path}: {set(a) ^ set(b)}"
+        for k in a:
+            if isinstance(a[k], dict):
+                same(a[k], b[k], path + "." + k)
+            else:
+                assert a[k] == b[k] or (isinstance(a[k], float) and abs(a[k] - b[k]) < 1e-15), f"{path}.{k}: {a[k]} != {b[k]}"
+    same(d, y)
+
+
+def _periodic_decay_matches_brute_force():
+    """Closed-form periodic EMG == numerical convolution of the pulse train."""
+    t0, tau, sg, per = 1.6, 2.0, 0.08, 12.5
+    t = np.linspace(0, per, 400, endpoint=False)
+    s = np.linspace(-200, per, 852001)          # excitation time axis: 200 ns history + 1 period
+    ds = s[1] - s[0]
+    ref = []
+    for ti in t[::40]:
+        u = ti - s                              # time since excitation at s
+        g = sum(np.exp(-0.5 * ((s - (t0 - n * per)) / sg) ** 2) for n in range(-1, 17)) / (sg * math.sqrt(2 * math.pi))
+        ref.append(np.sum(g * np.exp(-u / tau) * (u >= 0)) * ds)
+    got = F.periodic_decay(t[::40], t0, tau, sg, per)
+    assert np.allclose(got, ref, rtol=2e-3, atol=1e-6)
+
+
+def _mono_fit_recovers_tau_within_2pct():
+    y = simulate([2.5e-9], [1.0], seed=11)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1, 2]))
+    s = r["fits"][r["selected"]]
+    assert s["n_exp"] == 1, r["reason"]
+    assert abs(s["tau1_ns"] - 2.5) / 2.5 < 0.02
+    assert abs(s["t0_ns"] - 1.6) < 0.02 and abs(s["sigma_ns"] - 0.08) < 0.02
+    assert s["tau1_ns_se"] > 0 and abs(s["tau1_ns"] - 2.5) < 5 * s["tau1_ns_se"]
+    assert 0.7 < s["chi2_red"] < 1.6
+
+
+def _bi_fit_recovers_taus_within_5pct():
+    # equal amplitudes (alpha 0.5/0.5) -> photon fractions 0.2 / 0.8
+    y = simulate([0.8e-9, 3.2e-9], [0.2, 0.8], seed=2)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1, 2]))
+    s = r["fits"][r["selected"]]
+    assert s["n_exp"] == 2, r["reason"]
+    assert abs(s["tau1_ns"] - 0.8) / 0.8 < 0.05
+    assert abs(s["tau2_ns"] - 3.2) / 3.2 < 0.05
+    assert abs(s["alpha1"] - 0.5) < 0.05
+    # tau_amp = 2.0 ns, tau_int = (0.5*0.64+0.5*10.24)/(0.5*0.8+0.5*3.2) = 2.72 ns
+    assert abs(s["tau_amp_ns"] - 2.0) / 2.0 < 0.05
+    assert abs(s["tau_int_ns"] - 2.72) / 2.72 < 0.05
+
+
+def _periodic_correction_tau_5ns():
+    y = simulate([5e-9], [1.0], seed=7)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1]))
+    s = r["fits"][r["selected"]]
+    assert abs(s["tau1_ns"] - 5.0) / 5.0 < 0.02
+    # without the periodic (pile-up) term (period -> 1 us) the estimate is biased
+    r2 = F.fit_decay(y, TC, STEP, 1e-6, 1, fc())
+    assert abs(r2["tau1_ns"] - 5.0) / 5.0 > 0.05
+    assert r2["chi2_red"] > 3 * s["chi2_red"]
+
+
+def _phasor_mono_on_semicircle_after_irf_calibration():
+    y = simulate([2.5e-9], [1.0], seed=5, bg=0.0)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1]))
+    s = r["fits"][r["selected"]]
+    irfp = F.irf_phasor(s, FREQ)
+    _, g, sv = F.phasor_of_histogram(y, TC, FREQ, s["b_per_bin"])
+    gc, sc = F.calibrate(g, sv, irfp)
+    assert abs(gc ** 2 + sc ** 2 - gc) < 0.01          # universal semicircle
+    tp, tm = F.apparent_lifetimes(gc, sc, FREQ)
+    assert abs(tp - 2.5) / 2.5 < 0.03 and abs(tm - 2.5) / 2.5 < 0.03
+    # numeric (binned) and analytic IRF phasors agree for a narrow IRF
+    assert abs(irfp["phase_rad"] - irfp["analytic_phase_rad"]) < 0.02
+
+
+def _satellite_detected_and_fitted():
+    rng = np.random.default_rng(3)
+    n = 800_000
+    t = 1.6e-9 + rng.normal(0, 0.08e-9, n) + rng.exponential(1.5e-9, n)
+    t2 = 9.4e-9 + rng.normal(0, 0.08e-9, n // 30) + rng.exponential(1.5e-9, n // 30)
+    h, _ = np.histogram(np.mod(np.concatenate([t, t2]), T), bins=NB, range=(0, NB * STEP))
+    y = (h + rng.poisson(3, NB)).astype(float)
+    sat = F.detect_satellite(y, TC * 1e9, fc())
+    assert sat is not None and abs(sat["t_ns"] - 9.45) < 0.4
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1]))
+    s = r["fits"][r["selected"]]
+    assert s["satellite"] and abs(s["tau1_ns"] - 1.5) / 1.5 < 0.02
+    assert abs(s["r_satellite"] - 1 / 30) < 0.01
+
+
+def _quality_flag_low_photons():
+    y = simulate([2.5e-9], [1.0], n=3000, bg=0.2, seed=9)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1]))
+    assert r["fits"][0]["quality"].startswith("poor") and "photons" in r["fits"][0]["quality"]
+
+
+def _streaming_zcyxh_memmap(tmp_path):
+    """accumulate_raw streams a ZCYXH memmap in bands and reproduces the
+    direct sums and the per-pixel phasor of the z-summed decays."""
+    Z, C, Y, X = 3, 2, 12, 10
+    rng = np.random.default_rng(0)
+    mm = np.lib.format.open_memmap(tmp_path / "h.npy", mode="w+", dtype=np.uint16, shape=(Z, C, Y, X, NB))
+    shape = np.exp(-np.maximum(TC - 1.6e-9, 0) / 2.0e-9) * (TC > 1.5e-9) + 0.01
+    for z in range(Z):
+        for c in range(C):
+            lam = rng.uniform(0, 3, (Y, X, 1)) * shape[None, None, :]
+            mm[z, c] = rng.poisson(lam).astype(np.uint16)
+    mm.flush()
+    del mm                                          # close the writer memmap now (Windows file lock)
+    arr = np.load(tmp_path / "h.npy", mmap_mode="r")
+    try:
+        src = F.ArrayHistogramSource(arr, "ZCYXH", STEP, T, FREQ)
+        cfg = F.settings({"flim": {"max_ram_gb": 1e-6, "fit": {"mask_min_photons_per_pixel": 5}}})
+        acc = F.accumulate_raw(src, cfg)
+        full = np.array(arr, dtype=np.float64)      # in-RAM copy, no view on the file
+    finally:
+        # Release every reference to the read memmap before TemporaryDirectory
+        # removes h.npy: on Windows an open mapping makes the cleanup fail with
+        # PermissionError [WinError 32].
+        src = None
+        mmap_obj = getattr(arr, "_mmap", None)
+        del arr
+        import gc
+        gc.collect()
+        if mmap_obj is not None and not mmap_obj.closed:
+            try:
+                mmap_obj.close()
+            except BufferError:                     # a view still exists; gc above normally prevents this
+                pass
+    assert acc["n_bands"] == Z * C * Y              # 1-row bands under the tiny RAM budget
+    assert np.allclose(acc["decay_all"], full.sum(axis=(0, 2, 3)))
+    inten = full.sum(axis=-1)
+    m = inten >= 5
+    exp_mask = np.stack([full[:, c][m[:, c]].sum(axis=0) for c in range(C)])
+    assert np.allclose(acc["decay_masked"], exp_mask)
+    zsum = full.sum(axis=0)                         # C,Y,X,H
+    _, g, s = F.phasor_of_histogram(zsum[1, 4, 7], TC, FREQ)
+    I = acc["I"][1, 4, 7]
+    assert np.isclose(acc["IG"][1, 4, 7] / I, g) and np.isclose(acc["IS"][1, 4, 7] / I, s)
+
+
+# ---- child-to-parent mapping on a synthetic LAS X XML structure ----------
+_XML = """
+<LMSDataContainerHeader><Element Name="proj"><Children>
+ <Element Name="S_IMG_1"><Data><Image/></Data><Children>
+  <Element Name="FLIM"><Data><SingleMoleculeDetection/></Data><Children>
+   <Element Name="FlimDecayTime 1 ch1"><Data><Image/></Data></Element>
+   <Element Name="Phasor Real"><Data><Image/></Data></Element>
+  </Children></Element></Children></Element>
+ <Element Name="S_Img_1"><Data><Image/></Data><Children>
+  <Element Name="FLIM"><Data><SingleMoleculeDetection/></Data><Children>
+   <Element Name="FlimDecayTime 2 ch3"><Data><Image/></Data></Element>
+  </Children></Element></Children></Element>
+</Children></Element></LMSDataContainerHeader>"""
+
+
+class _Im:
+    def __init__(self, el, path):
+        self.xml_element, self.path, self.name = el, path, el.get("Name")
+
+
+class _Lif:
+    def __init__(self, xml):
+        self.xml_element = ET.fromstring(xml)
+        self.images = []
+
+        def walk(el, prefix):
+            for ch in el.findall("./Children/Element"):
+                p = (prefix + "/" if prefix else "") + ch.get("Name")
+                self.images.append(_Im(ch, p))
+                walk(ch, p)
+        walk(self.xml_element.find("Element"), "")
+
+
+def _child_to_parent_mapping_is_case_exact():
+    lif = _Lif(_XML)
+    by_el, anc = F._image_tree(lif)
+    im = {i.path: i for i in lif.images}
+    assert anc(im["S_IMG_1/FLIM/FlimDecayTime 1 ch1"].xml_element) is im["S_IMG_1/FLIM"]
+    assert anc(im["S_Img_1/FLIM/FlimDecayTime 2 ch3"].xml_element) is im["S_Img_1/FLIM"]
+    assert anc(im["S_IMG_1/FLIM"].xml_element) is im["S_IMG_1"]
+    assert anc(im["S_IMG_1"].xml_element) is None
+    kids = [i.path for i in lif.images if anc(i.xml_element) is im["S_IMG_1/FLIM"]]
+    assert sorted(kids) == ["S_IMG_1/FLIM/FlimDecayTime 1 ch1", "S_IMG_1/FLIM/Phasor Real"]
+
+
+def _parse_child_name():
+    assert F.parse_child_name("FlimDecayTime 2 ch3") == {"kind": "FlimDecayTime", "component": 2, "channel": 2}
+    assert F.parse_child_name("ChiSquare 1 ch1")["kind"] == "ChiSquare"
+    assert F.parse_child_name("Pattern Matching Scatter Plot Channel 2")["channel"] == 1
+    assert F.parse_child_name("Fast Flim") == {"kind": "Fast Flim", "component": None, "channel": None}
+
+
+def _lasx_fit_table_amplitude_weighting():
+    fd = ET.fromstring("""<FlimData><LifetimeDecays><LifetimeDecays><Channel>0</Channel>
+      <StackPlaneIndex>-1</StackPlaneIndex><RegionIndex>-1</RegionIndex>
+      <FitFlim><FitModel><BasicModel>ExponentialReconvolution</BasicModel><NumberExponentialComponents>2</NumberExponentialComponents>
+      <Parameters><Identifier>FlimDecayTime</Identifier><Type>Free</Type><Value>1e-9</Value></Parameters>
+      <Parameters><Identifier>FlimDecayTime</Identifier><ComponentIndex>1</ComponentIndex><Type>Free</Type><Value>3e-9</Value></Parameters>
+      <Parameters><Identifier>FlimAmplitude</Identifier><Type>Free</Type><Value>100</Value></Parameters>
+      <Parameters><Identifier>FlimAmplitude</Identifier><ComponentIndex>1</ComponentIndex><Type>Free</Type><Value>300</Value></Parameters>
+      <Parameters><Identifier>FlimMeanDecayTime</Identifier><Type>Derived</Type><Value>2.5e-9</Value></Parameters>
+      </FitModel></FitFlim></LifetimeDecays></LifetimeDecays></FlimData>""")
+    rows = F.lasx_fit_table(fd)
+    d = {r["parameter"]: r["value"] for r in rows}
+    assert math.isclose(d["tau_amp (sum a_i tau_i / sum a_i)"], 2.5e-9)
+    assert math.isclose(d["tau_int (sum a_i tau_i^2 / sum a_i tau_i)"], (100 * 1 + 300 * 9) / (100 + 900) * 1e-9)
+    assert abs(d["rel. diff FlimMeanDecayTime vs tau_amp"]) < 1e-12
+
+
+def _lasx_phasor_frame_check_raw():
+    y = simulate([2.0e-9], [1.0], seed=4)
+    _, g, s = F.phasor_of_histogram(y, TC, FREQ)
+    pint = np.array([[y.sum() * 0.25, y.sum() * 0.75]])
+    chk = F.lasx_phasor_frame_check(pint, np.full((1, 2), g), np.full((1, 2), s),
+                                    {"counts": y, "t_center_s": TC}, FREQ, 0.01)
+    assert chk["frame"] == "raw" and chk["distance"] < 1e-12
+    chk2 = F.lasx_phasor_frame_check(pint, np.full((1, 2), g + 0.05), np.full((1, 2), s),
+                                     {"counts": y, "t_center_s": TC}, FREQ, 0.01)
+    assert chk2["frame"] == "undetermined"
+
+
+def _emg_response_matches_numeric_convolution():
+    """EMG-IRF response == Gaussian-IRF response convolved numerically with
+    the unit-area exponential tail exp(-s/a)/a."""
+    t0, tau, sg, a, per = 1.6, 2.0, 0.06, 0.25, 12.5
+    t = np.linspace(0.5, 12.0, 60)
+    s = np.linspace(0, 25 * a, 20001)
+    k = np.exp(-s / a) / a
+    ref = [np.trapezoid(F.periodic_decay(ti - s, t0, tau, sg, per) * k, s) for ti in t]
+    got = F.periodic_decay_emg_irf(t, t0, tau, sg, a, per)
+    assert np.allclose(got, ref, rtol=1e-4, atol=1e-7)
+
+
+def _emg_irf_data_fitted_better_by_emg_mono():
+    y = simulate([2.5e-9], [1.0], sigma=0.06e-9, tau_irf=0.25e-9, seed=3)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1, 2]))
+    g = [f for f in r["fits"] if f["irf_model"] == "gaussian" and f["n_exp"] == 1][0]
+    e = [f for f in r["fits"] if f["irf_model"] == "emg" and f["n_exp"] == 1][0]
+    assert e["aic"] < g["aic"] - 100
+    assert 0.7 < e["chi2_red"] < 1.4 and g["chi2_red"] > 3
+    s = r["fits"][r["selected"]]
+    assert s["irf_model"] == "emg" and s["n_exp"] == 1, r["reason"]
+    assert abs(s["tau1_ns"] - 2.5) / 2.5 < 0.02
+    assert abs(s["tauirf_ns"] - 0.25) / 0.25 < 0.1
+
+
+def _emg_irf_data_bi_within_5pct():
+    # 3e6 photons: with an EMG IRF the fast component correlates with tau_irf
+    # (SE(tau1) ~ 0.02 ns = 2.7 % at 1e6 photons), so 1e6 is too few for a
+    # deterministic 5 % test; at 3e6, |tau1 - 0.8| < 0.01 ns for seeds 6-8.
+    y = simulate([0.8e-9, 3.2e-9], [0.2, 0.8], n=3_000_000, sigma=0.06e-9, tau_irf=0.15e-9, seed=6)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[1, 2]))
+    s = r["fits"][r["selected"]]
+    assert s["irf_model"] == "emg" and s["n_exp"] == 2, r["reason"]
+    assert abs(s["tau1_ns"] - 0.8) / 0.8 < 0.05 and abs(s["tau2_ns"] - 3.2) / 3.2 < 0.05
+    g2 = [f for f in r["fits"] if f["irf_model"] == "gaussian" and f["n_exp"] == 2][0]
+    assert s["aic"] < g2["aic"]
+
+
+def _tail_fit_recovers_3ns_within_3pct():
+    y = simulate([0.8e-9, 3.0e-9], [0.3, 0.7], sigma=0.06e-9, tau_irf=0.1e-9, seed=8)
+    r = F.fit_all_models(y, TC, STEP, T, fc(models=[2]))
+    s = r["fits"][r["selected"]]
+    tr = F.fit_tail_all(y, TC, STEP, T, fc(), s)
+    ts = tr["fits"][tr["selected"]]
+    long_tau = ts[f"tau{ts['n_exp']}_ns"]
+    assert abs(long_tau - 3.0) / 3.0 < 0.03, (long_tau, tr["reason"])
+    assert 0.7 < ts["chi2_red"] < 1.5
+    assert "tail window" in tr["window"]
+
+
+def _systematics_se_inflation():
+    y = simulate([0.8e-9, 3.2e-9], [0.2, 0.8], sigma=0.06e-9, tau_irf=0.25e-9, seed=4)
+    r = F.fit_decay(y, TC, STEP, T, 2, fc(), irf_model="gaussian")   # wrong IRF model -> chi2_red > 1
+    assert r["chi2_red"] > 1.5
+    f = math.sqrt(r["chi2_red"])
+    assert math.isclose(r["tau1_ns_se_sys"], r["tau1_ns_se"] * f, rel_tol=1e-9)
+    assert math.isclose(r["tau_amp_ns_se_sys"], r["tau_amp_ns_se"] * f, rel_tol=1e-9)
+
+
+def _sub_bin_rule():
+    """tau below 0.5 x bin width -> 'unresolved (sub-bin)', headline tau_int,
+    tau_amp marked unstable; a resolved fit keeps the default headline."""
+    base = {"n_exp": 2, "converged": True, "at_bound": "", "alpha1": 0.6, "alpha1_se": 0.01,
+            "alpha2": 0.4, "alpha2_se": 0.01, "tau2_ns": 2.0, "bin_width_ns": STEP * 1e9,
+            "n_photons": 1e6, "chi2_red": 1.0, "tau_amp_ns": 0.8, "tau_amp_ns_se": 0.01, "tau_amp_ns_se_sys": 0.01,
+            "tau_int_ns": 1.9, "tau_int_ns_se": 0.02, "tau_int_ns_se_sys": 0.02}
+    r = F._validate(dict(base, tau1_ns=0.03), fc())
+    assert r["resolution_flag"].startswith("unresolved (sub-bin)") and "0.0485" in r["resolution_flag"]
+    assert r["headline_lifetime"] == "tau_int" and r["headline_lifetime_ns"] == 1.9
+    assert r["tau_amp_status"].startswith("unstable") and r["valid"]
+    r2 = F._validate(dict(base, tau1_ns=0.05), fc())          # 0.05 > 0.0485: resolved
+    assert r2["resolution_flag"] == "ok" and r2["headline_lifetime"] == "tau_amp" and r2["tau_amp_status"] == "ok"
+    # end-to-end: a real fit carries the bin width and the flag
+    y = simulate([2.5e-9], [1.0], seed=11)
+    s = F.fit_all_models(y, TC, STEP, T, fc(models=[1]))["fits"][0]
+    assert math.isclose(s["bin_width_ns"], STEP * 1e9) and s["resolution_flag"] == "ok"
+
+
+class TestFlim(unittest.TestCase):
+    def test_defaults_match_yaml(self):
+        _defaults_match_yaml()
+
+    def test_periodic_decay_matches_brute_force(self):
+        _periodic_decay_matches_brute_force()
+
+    def test_mono_fit_recovers_tau_within_2pct(self):
+        _mono_fit_recovers_tau_within_2pct()
+
+    def test_bi_fit_recovers_taus_within_5pct(self):
+        _bi_fit_recovers_taus_within_5pct()
+
+    def test_periodic_correction_tau_5ns(self):
+        _periodic_correction_tau_5ns()
+
+    def test_phasor_mono_on_semicircle_after_irf_calibration(self):
+        _phasor_mono_on_semicircle_after_irf_calibration()
+
+    def test_satellite_detected_and_fitted(self):
+        _satellite_detected_and_fitted()
+
+    def test_quality_flag_low_photons(self):
+        _quality_flag_low_photons()
+
+    def test_child_to_parent_mapping_is_case_exact(self):
+        _child_to_parent_mapping_is_case_exact()
+
+    def test_parse_child_name(self):
+        _parse_child_name()
+
+    def test_lasx_fit_table_amplitude_weighting(self):
+        _lasx_fit_table_amplitude_weighting()
+
+    def test_lasx_phasor_frame_check_raw(self):
+        _lasx_phasor_frame_check_raw()
+
+    def test_emg_response_matches_numeric_convolution(self):
+        _emg_response_matches_numeric_convolution()
+
+    def test_emg_irf_data_fitted_better_by_emg_mono(self):
+        _emg_irf_data_fitted_better_by_emg_mono()
+
+    def test_emg_irf_data_bi_within_5pct(self):
+        _emg_irf_data_bi_within_5pct()
+
+    def test_tail_fit_recovers_3ns_within_3pct(self):
+        _tail_fit_recovers_3ns_within_3pct()
+
+    def test_systematics_se_inflation(self):
+        _systematics_se_inflation()
+
+    def test_sub_bin_rule(self):
+        _sub_bin_rule()
+
+    def test_streaming_zcyxh_memmap(self):
+        with tempfile.TemporaryDirectory() as d:    # strict cleanup: fails if a memmap is left open
+            _streaming_zcyxh_memmap(pathlib.Path(d))
+
+    def test_own_fit_skip_reason(self):
+        """Acquisitions without a stored decay histogram get an explicit reason."""
+        empty = ET.fromstring("<FlimData><LifetimeDecays><NumberChannels>3</NumberChannels></LifetimeDecays></FlimData>")
+        r = F.own_fit_skip_reason(empty, 1, "LMSRAW")
+        self.assertIn("FlimData/LifetimeDecays has no entries", r)
+        # one entry per channel, RawDataFrequency empty
+        blank = ET.fromstring("<FlimData><LifetimeDecays>" + "".join(
+            f"<LifetimeDecays><Channel>{c}</Channel><StackPlaneIndex>-1</StackPlaneIndex>"
+            "<RawDataFrequency></RawDataFrequency></LifetimeDecays>" for c in range(3)) + "</LifetimeDecays></FlimData>")
+        self.assertIn("entry of channel 2 has an empty RawDataFrequency", F.own_fit_skip_reason(blank, 1, "LMSRAW"))
+        self.assertIn("'LMSRAW'", r)
+        self.assertIn("no own decay fit / phasor", r)
+        self.assertIn("no FlimData element", F.own_fit_skip_reason(None, 0, "LMSRAW"))
+        other = ET.fromstring("<FlimData><LifetimeDecays><LifetimeDecays><Channel>0</Channel>"
+                              "</LifetimeDecays></LifetimeDecays></FlimData>")
+        self.assertIn("for channel 3", F.own_fit_skip_reason(other, 2, "LMSRAW"))
+        self.assertIn("PTU", F.own_fit_skip_reason(None, 0, "LMSRAW", "fit.source = 'ptu' but no PTU export found"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

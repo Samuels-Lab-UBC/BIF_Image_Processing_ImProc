@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.sem.steps.report -- run summary, conversion log, acquisition table and a generated methods paragraph per source folder.
+
+Purpose
+    Collect the tables of the other steps into
+      report/summary.md            counts per step, conversion log, every error and warning
+      report/acquisition_table.csv one row per micrograph: acquisition fields and conversion status
+      report/METHODS_sem.md        one generated methods paragraph per source folder (instrument,
+                                   accelerating voltage, working distance, detector, vacuum/pressure,
+                                   probe current, dwell, averaging, magnification, pixel size as
+                                   ranges; "not recorded" where the metadata hold no value)
+      report/run_info.json         the only file with a timestamp: versions, configuration digest,
+                                   requested steps, code commit when readable from .git
+    Only catalog is required; tables of steps that were not run are reported as "not run".
+Inputs
+    the tables of catalog, convert, render, analyse
+Outputs
+    see above (<work_dir>/report/)
+Parameters
+    none
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import json
+import platform
+import sys
+from pathlib import Path
+
+from emproc.sem import __version__
+from emproc.sem.config import REPO_ROOT
+from emproc.sem.steps._common import need_table, optional_table
+from emproc.sem.tables import num, write_csv
+
+VENDOR_NAME = {"zeiss": "Zeiss SmartSEM", "hitachi": "Hitachi"}
+ACQ_COLUMNS = ["id", "vendor", "source_index", "folder", "file", "instrument", "serial", "serial_raw", "date", "time",
+               "accelerating_voltage_kv", "landing_energy_kv", "working_distance_mm", "detector", "detector_b",
+               "vacuum_mode", "chamber_pressure_pa", "probe_current_a", "dwell_time_ns", "line_averaging",
+               "frame_averaging", "noise_reduction_mode", "magnification", "pixel_size_x_nm", "field_width_um",
+               "calibration_check", "databar_present", "twin_of", "duplicate_of", "catalog_status",
+               "conversion_status"]
+
+
+def _g(v: float) -> str:
+    """Whole numbers in full (10000, not 1e+04); others with 4 significant digits."""
+    if float(v).is_integer() and abs(v) < 1e12:
+        return str(int(v))
+    return format(v, ".4g")
+
+
+def num_range(rows: list[dict], field: str, unit: str, scale: float = 1.0) -> str:
+    """'5 kV' or '2-10 kV' over the rows' values; 'not recorded' if none (n missing appended)."""
+    vals = [num(r[field]) for r in rows]
+    have = [v * scale for v in vals if v is not None]
+    if not have:
+        return "not recorded"
+    lo, hi = min(have), max(have)
+    text = f"{_g(lo)} {unit}" if _g(lo) == _g(hi) else f"{_g(lo)}\u2013{_g(hi)} {unit}"
+    miss = len(vals) - len(have)
+    return text + (f" (not recorded for {miss})" if miss else "")
+
+
+def cat_values(rows: list[dict], field: str) -> str:
+    """Sorted distinct values, or 'not recorded'."""
+    vals = sorted({r[field] for r in rows if r[field]})
+    miss = sum(1 for r in rows if not r[field])
+    if not vals:
+        return "not recorded"
+    return ", ".join(vals) + (f" (not recorded for {miss})" if miss else "")
+
+
+def methods_paragraph(rows: list[dict], n_converted: int | None) -> str:
+    """Generated methods text for the micrographs of one folder (see module header)."""
+    vendors = ", ".join(sorted({VENDOR_NAME.get(r["vendor"], r["vendor"]) for r in rows}))
+    instruments = sorted({(r["instrument"] or "instrument model not recorded")
+                          + (f" (serial {r['serial']})" if r["serial"] else "") for r in rows})
+    dates = sorted(r["date"] for r in rows if r["date"])
+    when = (f" on {dates[0]}" if dates and dates[0] == dates[-1] else
+            f" between {dates[0]} and {dates[-1]}" if dates else "")
+    frames = sorted({f"{r['cols']} x {r['rows']}" for r in rows if r["rows"]})
+    n_bar = sum(1 for r in rows if r["databar_present"] == "true")
+    decel = [r for r in rows if r["landing_energy_kv"]]
+    p = [f"{len(rows)} micrograph{'s were' if len(rows) != 1 else ' was'} recorded on {'; '.join(instruments)} "
+         f"with {vendors} software {cat_values(rows, 'software_version')}{when}.",
+         f"Accelerating voltage {num_range(rows, 'accelerating_voltage_kv', 'kV')}"
+         + (f"; landing energy with beam deceleration {num_range(decel, 'landing_energy_kv', 'kV')}" if decel else "")
+         + f"; working distance {num_range(rows, 'working_distance_mm', 'mm')}"
+         + f"; detector {cat_values(rows, 'detector')}"
+         + (f"; second signal {cat_values(rows, 'detector_b')}" if any(r["detector_b"] for r in rows) else "")
+         + f"; vacuum {cat_values(rows, 'vacuum_mode')}"
+         + (f" at a chamber pressure of {num_range([r for r in rows if r['chamber_pressure_pa']], 'chamber_pressure_pa', 'Pa')}"
+            if any(r["vacuum_mode"] == "variable pressure" for r in rows) else "")
+         + f"; probe current {num_range(rows, 'probe_current_a', 'nA', 1e9)}"
+         + f"; dwell time {num_range(rows, 'dwell_time_ns', 'ns')}"
+         + f"; line averaging {num_range(rows, 'line_averaging', '')}".rstrip()
+         + f"; frame averaging {num_range(rows, 'frame_averaging', '')}".rstrip()
+         + f"; noise-reduction mode {cat_values(rows, 'noise_reduction_mode')}"
+         + f"; magnification {num_range(rows, 'magnification', 'x')}.",
+         f"Frames were stored at {', '.join(frames) or 'unknown'} pixels with a pixel size of "
+         f"{num_range(rows, 'pixel_size_x_nm', 'nm')}, taken from the vendor metadata (SEmProc reports the "
+         "instrument calibration and does not verify it against a calibration specimen).",
+         (f"A burned-in information bar was detected in {n_bar} micrograph{'s' if n_bar != 1 else ''}; its rows "
+          "were excluded from display scaling and image-quality measures but kept in the converted files. "
+          if n_bar else "")
+         + "Files were catalogued and converted losslessly to OME-TIFF (pixel SHA-256 verified on read-back)"
+         + (f" ({n_converted} of {len(rows)} converted)" if n_converted is not None else "")
+         + f" with SEmProc (emproc.sem {__version__}, ImProc, Reilly Perovich, "
+           "https://orcid.org/0009-0002-2767-9060)."]
+    return " ".join(x.replace("  ", " ") for x in p if x)
+
+
+def git_commit() -> str | None:
+    """Commit of the code repository read from .git (no subprocess); None if not readable."""
+    try:
+        git = REPO_ROOT / ".git"
+        head = (git / "HEAD").read_text(encoding="ascii").strip()
+        if not head.startswith("ref:"):
+            return head
+        ref = head.split(" ", 1)[1]
+        p = git / ref
+        if p.is_file():
+            return p.read_text(encoding="ascii").strip()
+        for line in (git / "packed-refs").read_text(encoding="ascii").splitlines():
+            if line.endswith(" " + ref):
+                return line.split(" ", 1)[0]
+    except OSError:
+        return None
+    return None
+
+
+def run(cfg) -> int:
+    """Run the report step (see module header)."""
+    micro = need_table(cfg, "catalog", "micrographs.csv")
+    files = need_table(cfg, "catalog", "files.csv")
+    twins = need_table(cfg, "catalog", "twins.csv")
+    dups = need_table(cfg, "catalog", "duplicates.csv")
+    tables = {s: optional_table(cfg, s, "errors.csv") for s in ("catalog", "convert", "render", "analyse")}
+    conv = optional_table(cfg, "convert", "conversion.csv")
+    disp = optional_table(cfg, "render", "display_ranges.csv")
+    qual = optional_table(cfg, "analyse", "image_quality.csv")
+    conv_by = {c["id"]: c for c in conv or []}
+    out_dir = cfg.out_dir("report")
+
+    acq = []
+    for m in micro:
+        row = {k: m.get(k) for k in ACQ_COLUMNS if k in m}
+        row["catalog_status"] = m["status"]
+        row["conversion_status"] = conv_by[m["id"]]["status"] if m["id"] in conv_by else ("not run" if conv is None else "")
+        acq.append(row)
+    write_csv(out_dir / "acquisition_table.csv", acq, ACQ_COLUMNS)
+
+    def count(rows, pred):
+        return sum(1 for r in rows if pred(r))
+
+    L = [f"# SEmProc run summary", "", f"emproc.sem {__version__}. Tables: catalog/, convert/, render/, analyse/ "
+         "under the work folder; this file is generated (do not edit).", "", "## Catalog", "",
+         "| quantity | value |", "|---|---|",
+         f"| files listed | {len(files)} |",
+         f"| Zeiss SmartSEM micrograph files | {count(files, lambda r: r['kind'] == 'zeiss_tiff')} |",
+         f"| Hitachi micrograph files | {count(files, lambda r: r['kind'] == 'hitachi_image')} |",
+         f"| Zeiss multi-frame TIFFs (left to vEmProc) | {count(files, lambda r: r['kind'] == 'zeiss_multiframe')} |",
+         f"| unique micrographs (by file SHA-256) | {len(micro)} |",
+         f"| duplicate files (byte-identical copies) | {count(files, lambda r: r['role'] == 'duplicate')} |",
+         f"| pixel-identical sets of different files | {len({d['set_id'] for d in dups if d['kind'] == 'pixels'})} |",
+         f"| Hitachi annotated/_raw pairs (paired / keys differ) | {count(twins, lambda r: r['status'] == 'paired')} / "
+         f"{count(twins, lambda r: r['status'] == 'keys_differ')} |",
+         f"| data bars detected | {count(micro, lambda r: r['databar_present'] == 'true')} |",
+         f"| no vendor pixel size | {count(micro, lambda r: r['status'] == 'ok' and not r['pixel_size_x_nm'])} |",
+         f"| pixel size and field width disagree (> 0.5 %) | {count(micro, lambda r: r['calibration_check'] == 'mismatch')} |",
+         f"| micrographs that failed in catalog | {count(micro, lambda r: r['status'] != 'ok')} |", ""]
+    for step, rows, what in (("convert", conv, "converted and verified"), ("render", disp, "rendered"),
+                             ("analyse", qual, "analysed")):
+        L.append(f"- {step}: " + ("not run" if rows is None else
+                                  f"{count(rows, lambda r: r['status'] == 'ok')} of {len(rows)} {what}"))
+    L += ["", "## Conversion log", ""]
+    if conv is None:
+        L.append("convert was not run.")
+    else:
+        L += ["| id | rows x cols | dtype | pixel SHA-256 match | physical size match | calibration | status |",
+              "|---|---|---|---|---|---|---|"]
+        for c in conv:
+            L.append(f"| {c['id']} | {c['rows']} x {c['cols']} | {c['dtype']} | {c.get('pixel_match', '')} | "
+                     f"{c.get('physical_match', '')} | {c.get('calibration', '')} | {c['status']} |")
+    L += ["", "## Errors and warnings", ""]
+    any_err = False
+    for step, rows in tables.items():
+        for r in rows or []:
+            any_err = True
+            L.append(f"- {step} [{r['severity']}] {r['id'] or ''} {r['file']}: {r['message']}")
+    if not any_err:
+        L.append("none")
+    (out_dir / "summary.md").write_bytes(("\n".join(L) + "\n").encode("utf-8"))
+
+    groups: dict[tuple, list[dict]] = {}
+    for m in micro:
+        if m["status"] == "ok":
+            groups.setdefault((int(m["source_index"]), m["folder"]), []).append(m)
+    M = ["# Methods paragraphs (generated by SEmProc; edit a copy, not this file)", "",
+         "One paragraph per source folder, generated from the vendor metadata of the micrographs in it. "
+         "Ranges are minimum to maximum; 'not recorded' means the metadata hold no value.", ""]
+    for (si, folder), rows in sorted(groups.items()):
+        n_conv = None if conv is None else sum(1 for r in rows if conv_by.get(r["id"], {}).get("status") == "ok")
+        M += [f"## Source {si}, folder `{folder}`", "", methods_paragraph(rows, n_conv), ""]
+    (out_dir / "METHODS_sem.md").write_bytes(("\n".join(M) + "\n").encode("utf-8"))
+
+    import numpy
+    import tifffile
+    import yaml
+
+    cfg_bytes = Path(cfg.source).read_bytes() if getattr(cfg, "source", None) else b""
+    info = {"tool": "emproc.sem", "version": __version__,
+            "written_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            "python": sys.version.split()[0], "platform": platform.platform(), "numpy": numpy.__version__,
+            "tifffile": tifffile.__version__, "pyyaml": yaml.__version__, "code_commit": git_commit(),
+            "config_file": str(cfg.source) if getattr(cfg, "source", None) else None,
+            "config_sha256": hashlib.sha256(cfg_bytes).hexdigest() if cfg_bytes else None,
+            "steps_requested": getattr(cfg, "requested_steps", None), "argv": getattr(cfg, "argv", None),
+            "sources": [str(s) for s in cfg.sources], "work_dir": str(cfg.work_dir)}
+    (out_dir / "run_info.json").write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"report: {len(micro)} micrographs, {len(groups)} folder paragraph(s)")
+    return 0

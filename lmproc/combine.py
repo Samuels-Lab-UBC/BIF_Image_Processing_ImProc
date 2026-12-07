@@ -1,0 +1,406 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.combine - one combined PDF of all analysis figures per micrograph.
+
+Purpose: every analysis figure of one micrograph in one PDF, in addition to the
+individual PDFs.
+
+For every analysed series (micrograph item) `<base>` with figures in
+`<session>/analysis/`, written to its own folder, a sibling of tif/png/meta/analysis
+named by the analysis config key `combined_dir` (default 'analysis_ALL'):
+
+    <session>/analysis_ALL/<base>__analysis_ALL.pdf
+        page 1   cover: item name, source raw path, instrument, construct,
+                 organism (display text from config naming.organism_names,
+                 else the code of the folder name), pixel size, acquisition date, lmproc code ids,
+                 date combined, credit, table of contents (page numbers)
+        page 2.. every individual analysis PDF of the item, pages copied
+                 verbatim with pypdf (no re-rendering: vector content and
+                 embedded images are kept byte-for-byte as page objects),
+                 one bookmark per source figure
+
+Order (deterministic): intensity -> spectral -> LAS X FLIM maps -> own
+decay-curve fits -> phasor -> fast FLIM -> other; alphabetical by file name
+inside a group (GROUPS below).
+
+Rules
+  * Inputs = top-level `<base>__*.pdf` files of the analysis folder whose
+    longest matching item base is `<base>` (so `X__DECON__*.pdf` never lands in
+    item `X`). `*__analysis_ALL.pdf`, `_superseded/` and the combined folder are
+    never inputs (inputs are read from analysis/ only; the combined folder holds
+    only combined PDFs, plus its own `_superseded/` of earlier combined PDFs).
+  * Individual PDFs are opened read-only and never changed.
+  * Idempotent: an item is skipped (status 'up-to-date') when its combined PDF
+    is newer than every input and the input list is unchanged, unless force.
+  * An existing combined PDF that is rebuilt is moved to `_superseded/` first
+    (rule: nothing is deleted or overwritten); the new file is written
+    to a temporary name and renamed.
+  * QA: the new file is re-opened under its temporary name and its page count
+    must equal the sum of the input page counts + 1 (cover) BEFORE it replaces
+    the combined PDF; on a mismatch the earlier combined PDF stays in place.
+    Unreadable or locked inputs, a page mismatch or a write failure give a
+    non-ok status with the reason; no input is dropped silently (an item with
+    an unreadable input gets no new combined PDF).
+  * Only verified items are combined: a series whose conversion.json or
+    __analysis.json records a status other than 'ok' gets status
+    'not-verified' and no new combined PDF.
+  Rows go to `<work_dir>/reports/qa_combined_pdfs.csv`.
+
+Credit: Reilly Perovich (ORCID 0009-0002-2767-9060).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+
+from improc import provenance as _prov   # disclosed provenance record in metadata (docs/PROVENANCE.md)
+
+ALL_SUFFIX = "__analysis_ALL.pdf"
+DEFAULT_COMBINED_DIR = "analysis_ALL"
+CREDIT = "Reilly Perovich (ORCID 0009-0002-2767-9060, https://orcid.org/0009-0002-2767-9060)"
+
+# (group label, regex on the figure kind = file name minus '<base>__' and '.pdf')
+GROUPS = [
+    ("intensity", re.compile(r"^(ch\d+_intensity|intensity.*|z_profile|t_profile|rgb_histogram)$")),
+    ("spectral", re.compile(r"^(spectral.*|emission_profile)$")),
+    ("LAS X FLIM maps", re.compile(r"^flim_lasx_")),
+    ("own decay-curve fits", re.compile(r"^flim_(fit|tailfit|decay)")),
+    ("phasor", re.compile(r"^flim_phasor")),
+    ("fast FLIM", re.compile(r"^flim_fastflim")),
+]
+OTHER = "other"
+# QA statuses that are not a failure of the combine step; every other status is counted as failed by lmproc.cli.
+# 'not-verified' (conversion or analysis status not ok: nothing combined) is counted by the analyse step that
+# recorded it; lmproc.cli counts it as a combine failure only for `--steps analyse --combine`, where no
+# analysis runs.
+COMBINE_OK = ("ok", "up-to-date", "no-inputs", "not-verified")
+QA_COLUMNS = ["item", "out_folder", "analysis_dir", "n_inputs", "sum_input_pages", "combined_pages",
+              "expected_pages", "status", "detail", "combined_pdf", "inputs"]
+
+
+def group_of(kind: str) -> tuple[int, str]:
+    for i, (label, rx) in enumerate(GROUPS):
+        if rx.search(kind):
+            return i, label
+    return len(GROUPS), OTHER
+
+
+def item_bases(analysis_dir: str) -> list[str]:
+    """Item bases present in an analysis folder (from `<base>__analysis.json`)."""
+    if not os.path.isdir(analysis_dir):
+        return []
+    return sorted(f[:-len("__analysis.json")] for f in os.listdir(analysis_dir)
+                  if f.endswith("__analysis.json"))
+
+
+def item_inputs(analysis_dir: str, base: str, all_bases: list[str] | None = None) -> list[dict]:
+    """Ordered input PDFs of one item: [{'path', 'kind', 'group', 'group_index'}]."""
+    all_bases = sorted(set((all_bases or []) + [base]))
+    out = []
+    if not os.path.isdir(analysis_dir):
+        return out
+    for f in os.listdir(analysis_dir):
+        p = os.path.join(analysis_dir, f)
+        if not (f.lower().endswith(".pdf") and os.path.isfile(p)) or f.endswith(ALL_SUFFIX):
+            continue
+        owners = [b for b in all_bases if f.startswith(b + "__")]
+        if not owners or max(owners, key=len) != base:
+            continue
+        kind = f[len(base) + 2:-4]
+        gi, gl = group_of(kind)
+        out.append({"path": p, "file": f, "kind": kind, "group": gl, "group_index": gi})
+    out.sort(key=lambda r: (r["group_index"], r["file"]))
+    return out
+
+
+def is_up_to_date(combined: str, inputs: list[dict]) -> bool:
+    """True when the combined PDF exists, is newer than every input and lists
+    exactly these inputs (recorded in its PDF metadata)."""
+    if not os.path.exists(combined) or not inputs:
+        return False
+    t = os.path.getmtime(combined)
+    if any(os.path.getmtime(r["path"]) >= t for r in inputs):
+        return False
+    try:
+        from pypdf import PdfReader
+        meta = PdfReader(combined).metadata or {}
+        listed = json.loads(meta.get("/LmprocInputs", "[]"))
+    except Exception:
+        return False
+    return listed == [r["file"] for r in inputs]
+
+
+def _cover_pdf(path: str, meta: dict, toc: list[tuple[int, str, str]]) -> None:
+    """One A4 portrait page (vector text) written with matplotlib."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    fig = plt.figure(figsize=(8.27, 11.69))
+    y = 0.955
+    fig.text(0.07, y, "Analysis figures (combined)", fontsize=15, weight="bold", va="top")
+    y -= 0.035
+    fig.text(0.07, y, str(meta.get("item", "")), fontsize=10.5, family="monospace", va="top")
+    y -= 0.03
+    fields = [("Output folder", meta.get("out_folder")), ("Source (raw)", meta.get("source")),
+              ("Source series", meta.get("source_series")), ("Instrument", meta.get("instrument")),
+              ("Organism", meta.get("organism")), ("Construct", meta.get("construct")),
+              ("Acquisition date", meta.get("acquisition_date")), ("Pixel size", meta.get("pixel_size")),
+              ("Figures made by", meta.get("figures_code")), ("Combined by", meta.get("combine_code")),
+              ("Combined (UTC)", meta.get("combined_utc")), ("Credit", CREDIT)]
+    import textwrap
+    for k, v in fields:
+        v = "" if v is None else str(v)
+        v = "not recorded" if v.strip() in ("", "nan", "None") else v
+        # monospace 8 pt is ~0.067 in per character: 78 characters fit the 5.5 in column
+        mono = k == "Source (raw)"
+        lines = textwrap.wrap(v, 78 if mono else 92, break_on_hyphens=False) or [""]
+        fig.text(0.07, y, k, fontsize=8, weight="bold", va="top")
+        for j, ln in enumerate(lines):
+            fig.text(0.27, y - j * 0.0145, ln, fontsize=8, va="top", family="monospace" if mono else None)
+        y -= 0.0145 * len(lines) + 0.005
+    y -= 0.01
+    fig.text(0.07, y, "Contents", fontsize=11, weight="bold", va="top")
+    y -= 0.022
+    fig.text(0.07, y, "Pages after the cover are the individual analysis PDFs, copied verbatim (not re-rendered); "
+             "each also exists as a separate file.", fontsize=7, va="top", style="italic")
+    y -= 0.02
+    n = len(toc)
+    size = 7.5 if n <= 40 else 6.0
+    step = 0.0135 if n <= 40 else 0.011
+    for page, group, f in toc:
+        fig.text(0.07, y, f"p. {page:>3d}", fontsize=size, family="monospace", va="top")
+        fig.text(0.14, y, group, fontsize=size, va="top")
+        fig.text(0.33, y, f, fontsize=size, family="monospace", va="top")
+        y -= step
+    with PdfPages(path, metadata={"Author": "Reilly Perovich, ORCID 0009-0002-2767-9060",
+                                  "Title": f"{meta.get('item', '')} analysis cover"}) as pp:
+        pp.savefig(fig)
+    plt.close(fig)
+
+
+def combined_dir_of(analysis_dir: str, name: str | None = None) -> str:
+    """<session>/<combined_dir>: sibling of the item's analysis folder."""
+    d = os.path.join(os.path.dirname(os.path.normpath(analysis_dir)), name or DEFAULT_COMBINED_DIR)
+    if os.path.normcase(os.path.normpath(d)) == os.path.normcase(os.path.normpath(analysis_dir)):
+        raise ValueError("combined_dir must differ from the analysis folder")
+    return d
+
+
+def combine_item(analysis_dir: str, base: str, meta: dict | None = None, all_bases: list[str] | None = None,
+                 force: bool = False, combine_code: str = "", out_dir: str | None = None) -> dict:
+    """Build `<out_dir>/<base>__analysis_ALL.pdf` (default out_dir: the
+    'analysis_ALL' sibling of `analysis_dir`) from the item's PDFs in
+    `analysis_dir`. Returns one QA row."""
+    import tempfile
+    from pypdf import PdfReader, PdfWriter
+    meta = dict(meta or {})
+    out_dir = out_dir or combined_dir_of(analysis_dir)
+    out = os.path.join(out_dir, base + ALL_SUFFIX)
+    inputs = item_inputs(analysis_dir, base, all_bases if all_bases is not None else item_bases(analysis_dir))
+    row = {"item": base, "out_folder": meta.get("out_folder", ""), "analysis_dir": analysis_dir,
+           "n_inputs": len(inputs), "sum_input_pages": None, "combined_pages": None, "expected_pages": None,
+           "status": "", "detail": "", "combined_pdf": out, "inputs": "; ".join(r["file"] for r in inputs)}
+    if not inputs:
+        row.update(status="no-inputs", detail="no individual analysis PDF for this item")
+        return row
+    readers, bad = [], []
+    for r in inputs:
+        try:
+            with open(r["path"], "rb") as fh:
+                data = fh.read()
+            import io
+            rd = PdfReader(io.BytesIO(data))
+            r["pages"] = len(rd.pages)
+            readers.append((r, rd))
+        except Exception as e:                      # locked, truncated, not a PDF ...
+            bad.append(f"{r['file']}: {type(e).__name__}: {e}"[:300])
+    if bad:
+        row.update(status="input-unreadable", detail=" | ".join(bad))
+        return row
+    total = sum(r["pages"] for r in inputs)
+    row.update(sum_input_pages=total, expected_pages=total + 1)
+    if not force and is_up_to_date(out, inputs):
+        try:
+            row["combined_pages"] = len(PdfReader(out).pages)
+        except Exception as e:
+            row.update(status="combined-unreadable", detail=f"{type(e).__name__}: {e}"[:300])
+            return row
+        ok = row["combined_pages"] == total + 1
+        row.update(status="up-to-date" if ok else "page-mismatch",
+                   detail="" if ok else f"combined has {row['combined_pages']} pages, expected {total + 1}")
+        return row
+    # table of contents: page numbers in the combined file (cover = 1)
+    toc, page = [], 2
+    for r in inputs:
+        toc.append((page, r["group"], r["file"]))
+        page += r["pages"]
+    meta.setdefault("item", base)
+    meta["combine_code"] = combine_code or meta.get("combine_code", "")
+    meta["combined_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    os.makedirs(out_dir, exist_ok=True)
+    fd_, tmp_cover = tempfile.mkstemp(suffix=".pdf", prefix="lmproc_cover_")   # outside the combined folder
+    os.close(fd_)
+    tmp_out = out + ".tmp"
+    try:
+        _cover_pdf(tmp_cover, meta, toc)
+        w = PdfWriter()
+        cov = PdfReader(tmp_cover)
+        if len(cov.pages) != 1:
+            raise RuntimeError(f"cover has {len(cov.pages)} pages")
+        w.add_page(cov.pages[0])
+        w.add_outline_item(title="Cover and contents", page_number=0)
+        start = 1
+        for r, rd in readers:
+            for pg in rd.pages:
+                w.add_page(pg)                       # page object copied as is (no re-rendering)
+            w.add_outline_item(title=f"{r['group']}: {r['kind']}", page_number=start)
+            start += r["pages"]
+        w.add_metadata({"/Title": f"{base} - all analysis figures", "/Author": "Reilly Perovich, ORCID 0009-0002-2767-9060",
+                        "/Subject": "lmproc combined analysis PDF", "/LmprocInputs": json.dumps([r["file"] for r in inputs]),
+                        "/LmprocCode": str(meta.get("combine_code", ""))})
+        with open(tmp_out, "wb") as fh:
+            w.write(fh)
+        import io
+        with open(tmp_out, "rb") as fh:           # read into memory: the file is not held open on Windows
+            n_tmp = len(PdfReader(io.BytesIO(fh.read())).pages)
+        if n_tmp != total + 1:                   # checked before the final file is replaced
+            row.update(status="page-mismatch", combined_pages=n_tmp,
+                       detail=f"new combined PDF has {n_tmp} pages, expected {total + 1}; earlier file kept")
+            os.remove(tmp_out)                   # our own temporary file only
+            return row
+        if os.path.exists(out):
+            from .convert import move_aside
+            move_aside(out)                          # never overwrite
+        os.replace(tmp_out, out)
+        _prov.embed_pdf(out, "lmproc", "analyse.combine")   # incremental update, pages untouched
+    except Exception as e:
+        row.update(status="write-failed", detail=f"{type(e).__name__}: {e}"[:300])
+        for p in (tmp_out,):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)                     # our own temporary file only
+                except OSError:
+                    pass
+        return row
+    finally:
+        if os.path.exists(tmp_cover):
+            try:
+                os.remove(tmp_cover)                 # our own temporary file only
+            except OSError:
+                pass
+    n = len(PdfReader(out).pages)
+    row["combined_pages"] = n
+    ok = n == total + 1
+    row.update(status="ok" if ok else "page-mismatch",
+               detail="" if ok else f"combined has {n} pages, expected {total + 1}")
+    return row
+
+
+def item_meta(row: dict, worked: dict | None = None, analysis_json: dict | None = None,
+              tree_commits: dict | None = None, organism_names: dict | None = None) -> dict:
+    """Cover-page fields from the catalogue row, worked_up_images.csv and the
+    item's __analysis.json (every value as recorded; 'not recorded' if absent).
+    `organism_names` = {code: display text} (config naming.organism_names); a code
+    without an entry is shown as the code."""
+    worked = worked or {}
+    aj = analysis_json or {}
+    tree_commits = tree_commits or {}
+    folder = str(row.get("out_folder") or worked.get("out_folder") or "")
+    m = re.match(r"^\d{4}_\d{2}_\d{2}_([A-Za-z]{2})_", folder)
+    org = (organism_names or {}).get(m.group(1), m.group(1)) if m else None
+    px = worked.get("pixel_size_um", row.get("physical_size_x_um"))
+    try:
+        px = f"{float(px):.6g} um/px (OME PhysicalSizeX)"
+    except (TypeError, ValueError):
+        px = None
+    trees = sorted({str(aj.get("lmproc_git_tree") or "")} - {""})
+    fig_code = "; ".join(f"lmproc tree {t[:12]}" + (f" = commit {tree_commits[t][:12]}" if t in tree_commits else "")
+                         for t in trees) or None
+    cons = worked.get("construct")
+    if cons in (None, "") or str(cons) == "nan":
+        cons = worked.get("construct_window") or row.get("construct")
+    return {"item": row.get("out_base"), "out_folder": folder, "source": row.get("path"),
+            "source_series": row.get("series"), "instrument": worked.get("instrument"),
+            "organism": org, "construct": cons, "acquisition_date": worked.get("acquisition_date"),
+            "pixel_size": px, "figures_code": fig_code}
+
+
+def _conversion_status(row: dict):
+    """Status recorded in meta/<base>.conversion.json; None without a record, 'UNREADABLE' if not parsable."""
+    p = os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta", row["out_base"] + ".conversion.json")
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, encoding="utf8") as fh:
+            return json.load(fh).get("status")
+    except (ValueError, OSError):
+        return "UNREADABLE"
+
+
+def run_combine(todo, wd: str, acfg: dict, versions: dict, force: bool = False, log=print,
+                tree_commits: dict | None = None, organism_names: dict | None = None) -> list[dict]:
+    """Combine every item of `todo` (catalogue rows) and update
+    <wd>/reports/qa_combined_pdfs.csv (rows of other items are kept). An item whose
+    meta/<base>.conversion.json or <base>__analysis.json records a status other than 'ok' is not combined
+    (status 'not-verified'). Returns the QA rows; lmproc.cli counts statuses outside COMBINE_OK as failed."""
+    import pandas as pd
+    from . import analysis as an
+    rep = os.path.join(wd, "reports")
+    os.makedirs(rep, exist_ok=True)
+    wpath = os.path.join(rep, "worked_up_images.csv")
+    worked = {}
+    if os.path.exists(wpath):
+        wdf = pd.read_csv(wpath)
+        worked = {r["image"]: r for r in wdf.to_dict("records")}
+    tree = versions.get("git_tree_lmproc", "")
+    code = f"lmproc.combine, lmproc tree {tree[:12]}" + (f" = commit {tree_commits[tree][:12]}"
+                                                        if tree_commits and tree in tree_commits else "")
+    rows, bases_cache = [], {}
+    for r in todo.to_dict("records"):
+        if not isinstance(r.get("out_tif"), str):
+            continue
+        adir = an.analysis_dir(r, acfg)
+        if adir not in bases_cache:
+            bases_cache[adir] = item_bases(adir)
+        aj = {}
+        ajp = os.path.join(adir, r["out_base"] + "__analysis.json")
+        if os.path.exists(ajp):
+            try:
+                with open(ajp, encoding="utf8") as fh:
+                    aj = json.load(fh)
+            except ValueError:
+                aj = {"status": "UNREADABLE"}
+        cst = _conversion_status(r)
+        why = [f"{k} status {v}" for k, v in (("conversion", cst), ("analysis", aj.get("status") if aj else None))
+               if v is not None and v != "ok"]
+        if why:                                  # stale figures of an unverified series are never combined
+            q = {c: None for c in QA_COLUMNS}
+            q.update(item=r["out_base"], out_folder=r.get("out_folder", ""), analysis_dir=adir, n_inputs=0,
+                     status="not-verified", detail="; ".join(why) + ": not combined", combined_pdf="", inputs="")
+            rows.append(q)
+            log(f"combine {r['out_base']}: not-verified ({'; '.join(why)}); not combined")
+            continue
+        meta = item_meta(r, worked.get(r["out_base"]), aj, tree_commits, organism_names)
+        q = combine_item(adir, r["out_base"], meta, bases_cache[adir], force=force, combine_code=code,
+                         out_dir=combined_dir_of(adir, acfg.get("combined_dir") or DEFAULT_COMBINED_DIR))
+        rows.append(q)
+        if q["status"] not in COMBINE_OK:
+            log(f"combine {r['out_base']}: {q['status']} {q['detail']}"[:400])
+    fp = os.path.join(rep, "qa_combined_pdfs.csv")
+    new = pd.DataFrame(rows, columns=QA_COLUMNS)
+    if os.path.exists(fp) and os.path.getsize(fp) > 2:
+        try:
+            old = pd.read_csv(fp)
+            old = old[~old["item"].isin(set(new["item"]))]
+            new = pd.concat([old, new], ignore_index=True)
+        except pd.errors.EmptyDataError:
+            pass
+    new.to_csv(fp, index=False)
+    st = pd.Series([q["status"] for q in rows]).value_counts().to_dict() if rows else {}
+    log(f"combine: {len(rows)} items; status {st}; -> {fp}")
+    return rows

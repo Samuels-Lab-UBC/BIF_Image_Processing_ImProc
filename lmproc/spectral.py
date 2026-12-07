@@ -1,0 +1,529 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.spectral - detection-window spectra and coarse channel emission
+profiles, from VENDOR METADATA ONLY (no band is ever assumed or guessed).
+Lambda-scan (spectral-axis) images are not handled by this module, so a
+'spectrum' here is (a) the excitation lines and detection windows that were
+set, and (b) the background-subtracted mean intensity of each fluorescence
+channel plotted at its detection-band centre.
+
+(a) DETECTION WINDOWS  <base>__spectral_windows.{png,pdf,csv,json}
+    Leica LIF (liffile, XML only; image = the LAS X element whose path equals
+        the Bio-Formats series name, k-th occurrence):
+        channel k        own ChannelDescription k: DetectorName, DyeName,
+                         ChannelType (PhotonCounting/PhotonIntegration/
+                         MeanArrivalTime), DigitalGatingMode,
+                         SequentialSettingIndex s
+        setting          HardwareSetting/ATLConfocalSettingDefinition (master);
+                         for sequential acquisitions with >1 sequence, the
+                         s-th LDM_Block_Sequential_List definition for lasers
+                         and detectors
+        detector         DetectorList/Detector[@Name = DetectorName]: Type,
+                         ScanType (Internal = descanned HyD S/X, RLD = non-
+                         descanned NDD, TLD = transmitted), Gain,
+                         AcquisitionModeName (HyD mode), Channel number
+        band             MultiBand[@Channel = Detector@Channel] in Spectro
+                         (internal detectors) or Spectro_RLD (non-descanned,
+                         4Tune) : LeftWorld..RightWorld nm. LAS X stores
+                         Spectro only in the master setting; for a sequence
+                         s > 0 of a multi-sequence acquisition the master band
+                         is used and flagged band_confidence =
+                         'master_setting_only'.
+        excitation       AotfList/Aotf/LaserLineSetting with IntensityDev >
+                         spectral.laser_min_intensity_percent (%), per sequence;
+                         multiphoton lines (> axis maximum) are listed in the
+                         figure as text, not drawn.
+    Olympus cellSens (.vsi; <base>.original_metadata.json):
+        The light-path element names are stored by cellSens under the keys
+        'Microscope Objective Name #k' (the objective first, then one group
+        per channel). Groups = equal split of the remaining elements into
+        SizeC groups. A band-pass name 'B<centre>/<width>' gives
+        centre -/+ width/2. A band is ACCEPTED only when exactly one distinct
+        band-pass of the channel's group contains that channel's OME
+        EmissionWavelength (as corrected by lmproc convert); otherwise the
+        band is listed as missing. band_confidence = 'inferred_validated'.
+        Laser lines are not recorded by cellSens -> listed as missing
+        (OME ExcitationWavelength is used if present). Exposure per channel =
+        OME Plane ExposureTime.
+    Other formats: OME ExcitationWavelength (line) and EmissionWavelength
+        (a single value, no band edges -> band listed as missing).
+    Every absent value -> <work_dir>/reports/spectral_missing.csv.
+
+(b) EMISSION PROFILE  <base>__emission_profile.{png,pdf,csv,json}
+    Channels: role FL with an accepted band. Common mask = Otsu threshold
+    (lmproc.analysis.otsu_threshold, 256 bins) on S = sum over those channels
+    of (MIP_c - background_c), mask = S > threshold. Per channel: mean +- SD
+    of (MIP_c - background_c) over the mask pixels, n = mask pixels; plotted at
+    the band centre, horizontal error bar = half the band width. Raw and
+    normalised (to the largest mean) panels. Channels that differ in detector,
+    gain, detector mode, exposure or excitation setting are flagged 'not
+    directly comparable' (figure and CSV); those settings are recorded.
+
+Credit: Reilly Perovich (ORCID 0009-0002-2767-9060).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+
+import numpy as np
+
+from . import analysis as an
+
+
+# ---------------------------------------------------------------------------
+# Leica LIF
+# ---------------------------------------------------------------------------
+def _hw(xe):
+    att = xe.find("./Data/Image/Attachment[@Name='HardwareSetting']")
+    if att is None:
+        return None, []
+    main = att.find("ATLConfocalSettingDefinition")
+    if main is None:
+        main = att.find("LDM_Block_Sequential/LDM_Block_Sequential_Master/ATLConfocalSettingDefinition")
+    seqs = att.findall("LDM_Block_Sequential/LDM_Block_Sequential_List/ATLConfocalSettingDefinition")
+    return main, seqs
+
+
+def _band_of(defn, det_channel: str):
+    if defn is None or det_channel is None:
+        return None, ""
+    for blk in ("Spectro", "Spectro_RLD"):
+        for mb in defn.findall(f"{blk}/MultiBand"):
+            if mb.get("Channel") == det_channel:
+                b0, b1 = an._f(mb.get("LeftWorld")), an._f(mb.get("RightWorld"))
+                if b0 is not None and b1 is not None and b1 > b0:
+                    return (b0, b1), f"{blk}/MultiBand[@Channel={det_channel}]"
+                return None, f"{blk}/MultiBand[@Channel={det_channel}] has no valid edges ({b0}, {b1})"
+    return None, ""
+
+
+def _lasers_of(defn, thr: float) -> list:
+    out = []
+    if defn is None:
+        return out
+    names = {an._f(l.get("Wavelength")): l.get("LaserName") for l in defn.findall("LaserArray/Laser")}
+    for k, a in enumerate(defn.findall("AotfList/Aotf")):
+        for l in a.findall("LaserLineSetting"):
+            wl, it = an._f(l.get("LaserLine")), an._f(l.get("IntensityDev"))
+            if wl is not None and it is not None and it > thr:
+                out.append(dict(wavelength_nm=wl, intensity_percent=it, aotf=k, laser=names.get(wl, "")))
+    return out
+
+
+def lif_windows(lif_path: str, name: str, occurrence: int, chans: list, acfg: dict) -> dict:
+    import liffile
+    from .catalog import channel_props_of
+    thr = float(acfg["spectral"].get("laser_min_intensity_percent", 0.0))
+    with liffile.LifFile(lif_path) as lf:
+        same = [im for im in lf.images if im.path == name]
+        if not same:
+            return dict(channels=[], lasers=[], meta={}, missing=[dict(channel="", field="all",
+                        reason=f"no LIF image with path '{name}' in {os.path.basename(lif_path)}")])
+        im = same[min(occurrence, len(same) - 1)]
+        xe = im.xml_element
+        props = channel_props_of(xe)
+        main, seqs = _hw(xe)
+        multi = len(seqs) > 1
+        meta = dict(source="Leica LIF XML (liffile)", image_path=im.path, occurrence=occurrence,
+                    n_sequences=max(1, len(seqs)), objective=None if main is None else main.get("ObjectiveName"),
+                    numerical_aperture=None if main is None else main.get("NumericalAperture"),
+                    pinhole_airy=None if main is None else main.get("PinholeAiry"),
+                    pixel_dwell_time_s=None if main is None else main.get("PixelDwellTime"),
+                    frame_average=None if main is None else main.get("FrameAverage"),
+                    line_average=None if main is None else main.get("LineAverage"),
+                    frame_accumulation=None if main is None else main.get("FrameAccumulation"),
+                    filters=[] if main is None else [dict(wheel=w.get("FilterWheelName"), filter=w.get("FilterName"))
+                                                    for w in main.findall("FilterWheel/Wheel")])
+        out, missing, lasers_all = [], [], {}
+        if main is None:
+            missing.append(dict(channel="", field="hardware_setting", reason="no HardwareSetting attachment"))
+        if len(props) != len(chans):
+            missing.append(dict(channel="", field="channel_alignment",
+                                reason=f"{len(props)} LIF ChannelDescriptions vs {len(chans)} converted channels"))
+        for k, ch in enumerate(chans):
+            p = props[k] if k < len(props) else {}
+            s = int(p.get("SequentialSettingIndex") or 0)
+            defn = seqs[s] if (multi and s < len(seqs)) else main
+            det = None
+            for d_ in (defn, main):
+                if d_ is None:
+                    continue
+                for e in d_.findall("DetectorList/Detector"):
+                    if e.get("Name") == p.get("DetectorName"):
+                        det = e
+                        break
+                if det is not None:
+                    break
+            band, bsrc = _band_of(defn, None if det is None else det.get("Channel"))
+            conf = "exact"
+            if band is None and defn is not main:
+                band, bsrc = _band_of(main, None if det is None else det.get("Channel"))
+                if band is not None:
+                    conf = "master_setting_only"
+                    bsrc = "master " + bsrc + f" (sequence {s} definition has no Spectro block)"
+            lz = _lasers_of(defn, thr)
+            lasers_all[s] = lz
+            dye = p.get("DyeName") or (det.get("DyeName") if det is not None else "") or ch.get("dye") or ""
+            rec = dict(channel=k, name=ch.get("name"), role=ch.get("role"), colour=ch.get("colour"), dye=dye,
+                       detector=p.get("DetectorName"), detector_type=None if det is None else det.get("Type"),
+                       scan_type=None if det is None else det.get("ScanType"),
+                       detector_mode=None if det is None else det.get("AcquisitionModeName"),
+                       gain=None if det is None else an._f(det.get("Gain")),
+                       channel_type=p.get("ChannelType"), gating=p.get("DigitalGatingMode"), sequence=s,
+                       excitation=json.dumps([dict(nm=l["wavelength_nm"], pct=round(l["intensity_percent"], 3))
+                                              for l in lz]),
+                       exposure_s=None)
+            if ch.get("role") == "TL" or (det is not None and det.get("ScanType") == "TLD"):
+                rec.update(band_begin_nm=None, band_end_nm=None, band_source="transmitted light (no emission band)",
+                           band_confidence="not_applicable")
+            elif band is None:
+                why = bsrc or (f"no MultiBand for detector channel {det.get('Channel')}" if det is not None
+                               else f"detector '{p.get('DetectorName')}' not in DetectorList")
+                rec.update(band_begin_nm=None, band_end_nm=None, band_source="", band_confidence="missing")
+                missing.append(dict(channel=k, field="detection_band", reason=why))
+            else:
+                rec.update(band_begin_nm=band[0], band_end_nm=band[1], band_source=bsrc, band_confidence=conf)
+            if not lz and ch.get("role") != "TL":
+                missing.append(dict(channel=k, field="excitation",
+                                    reason=f"no laser line with IntensityDev > {thr} % in sequence {s}"))
+            out.append(rec)
+        meta["lasers_by_sequence"] = {str(k): v for k, v in lasers_all.items()}
+    return dict(channels=out, lasers=[dict(l, sequence=s) for s, v in lasers_all.items() for l in v],
+                meta=meta, missing=missing)
+
+
+# ---------------------------------------------------------------------------
+# Olympus cellSens
+# ---------------------------------------------------------------------------
+def _numbered(d: dict, stem: str) -> list:
+    out = []
+    for k, v in d.items():
+        m = re.fullmatch(re.escape(stem) + r"\s*#(\d+)", k)
+        if m:
+            out.append((int(m.group(1)), v))
+    return [v for _, v in sorted(out)]
+
+
+def cellsens_windows(row: dict, st, chans: list, acfg: dict) -> dict:
+    sp = acfg["spectral"]
+    p = os.path.join(an.meta_dir_of(row), row["out_base"] + ".original_metadata.json")
+    om = {}
+    if os.path.exists(p):
+        with open(p, encoding="utf8") as fh:
+            j = json.load(fh)
+        om = {**(j.get("global") or {}), **(j.get("series") or {})}
+    elems = _numbered(om, "Microscope Objective Name")
+    nC = len(chans)
+    missing, out = [], []
+    groups = None
+    if elems and len(elems) > 1 and (len(elems) - 1) % nC == 0:
+        g = (len(elems) - 1) // nC
+        groups = [elems[1 + k * g: 1 + (k + 1) * g] for k in range(nC)]
+    meta = dict(source="cellSens original metadata (" + os.path.basename(p) + ")" if om else "none",
+                light_path_elements=elems, objective=elems[0] if elems else om.get("Microscope Objective Name"),
+                numerical_aperture=om.get("Microscope Numerical Aperture"),
+                camera=next((v for v in _numbered(om, "Microscope Device Model") if "camera" in str(v).lower()), None),
+                camera_bit_depth=om.get("Microscope Camera Actual Bit Depth"),
+                laser_lamp_intensity_raw=_numbered(om, "Microscope Laser/Lamp Intensity"),
+                grouping=(f"objective + {nC} groups of {(len(elems) - 1) // nC}" if groups else
+                          f"not groupable ({len(elems)} elements, {nC} channels)"))
+    if not om:
+        missing.append(dict(channel="", field="all", reason="no original_metadata.json"))
+    rb = re.compile(sp["cellsens_band_regex"])
+    rd = re.compile(sp["cellsens_dichroic_regex"])
+    for k, ch in enumerate(chans):
+        oc = st.channels[k] if k < len(st.channels) else {}
+        wl = oc.get("emission_nm")
+        exl = oc.get("excitation_nm")
+        expo = st.planes.get((0, k, 0), {}).get("exposure_s")
+        grp = groups[k] if groups else []
+        cands = sorted({(float(m.group(1)) - float(m.group(2)) / 2, float(m.group(1)) + float(m.group(2)) / 2, e)
+                        for e in grp for m in [rb.match(str(e).strip())] if m})
+        dich = [e for e in grp if rd.match(str(e).strip())]
+        rec = dict(channel=k, name=ch.get("name"), role=ch.get("role"), colour=ch.get("colour"),
+                   dye=ch.get("dye", "") or "", detector=meta["camera"], detector_type="camera",
+                   scan_type="widefield/spinning disk", detector_mode="", gain=None,
+                   channel_type="", gating="", sequence=None, exposure_s=expo,
+                   excitation=json.dumps([dict(nm=exl, pct=None)]) if exl else "[]",
+                   light_path_group=json.dumps(grp), dichroic=";".join(dich),
+                   vendor_emission_nm=wl)
+        if ch.get("role") == "TL":
+            rec.update(band_begin_nm=None, band_end_nm=None, band_source="transmitted light (no emission band)",
+                       band_confidence="not_applicable")
+        else:
+            inside = sorted({(a, b) for a, b, e in cands if wl is not None and a <= wl <= b})
+            if wl is None:
+                why = "no OME EmissionWavelength to validate a light-path band-pass"
+            elif not groups:
+                why = meta["grouping"]
+            elif not cands:
+                why = f"no band-pass filter name in light-path group {grp}"
+            elif len(inside) != 1:
+                why = (f"{len(inside)} distinct band-passes of group {grp} contain the emission wavelength "
+                       f"{wl:g} nm (need exactly 1)")
+            else:
+                why = ""
+            if why:
+                rec.update(band_begin_nm=None, band_end_nm=None, band_source="", band_confidence="missing")
+                missing.append(dict(channel=k, field="detection_band", reason=why))
+            else:
+                a, b = inside[0]
+                fname = [e for a_, b_, e in cands if (a_, b_) == (a, b)][0]
+                rec.update(band_begin_nm=a, band_end_nm=b, band_confidence="inferred_validated",
+                           band_source=(f"cellSens light-path element '{fname}' (group {k}); contains OME "
+                                        f"EmissionWavelength {wl:g} nm"))
+            if not exl:
+                missing.append(dict(channel=k, field="excitation",
+                                    reason="laser line not recorded in cellSens metadata (only 'Laser/Lamp Intensity #k' values)"))
+        out.append(rec)
+    lasers = [dict(wavelength_nm=r["excitation"] and json.loads(r["excitation"])[0]["nm"], intensity_percent=None,
+                   sequence=r["sequence"], laser="OME ExcitationWavelength")
+              for r in out if r["excitation"] not in ("[]", "")]
+    return dict(channels=out, lasers=lasers, meta=meta, missing=missing)
+
+
+def ome_windows(st, chans: list) -> dict:
+    out, missing, lasers = [], [], []
+    for k, ch in enumerate(chans):
+        oc = st.channels[k] if k < len(st.channels) else {}
+        rec = dict(channel=k, name=ch.get("name"), role=ch.get("role"), colour=ch.get("colour"),
+                   dye=ch.get("dye", "") or (oc.get("fluor") or ""), detector="", detector_type="",
+                   scan_type="", detector_mode="", gain=None, channel_type="", gating="", sequence=k,
+                   exposure_s=st.planes.get((0, k, 0), {}).get("exposure_s"),
+                   excitation=json.dumps([dict(nm=oc["excitation_nm"], pct=None)]) if oc.get("excitation_nm") else "[]",
+                   vendor_emission_nm=oc.get("emission_nm"), band_begin_nm=None, band_end_nm=None,
+                   band_source="", band_confidence="missing")
+        if ch.get("role") == "TL":
+            rec.update(band_source="transmitted light (no emission band)", band_confidence="not_applicable")
+        else:
+            missing.append(dict(channel=k, field="detection_band",
+                                reason=("only a single OME EmissionWavelength "
+                                        f"({oc['emission_nm']:g} nm), no band edges" if oc.get("emission_nm")
+                                        else "no emission band or wavelength in OME/vendor metadata")))
+            if oc.get("excitation_nm"):
+                lasers.append(dict(wavelength_nm=oc["excitation_nm"], intensity_percent=None, sequence=k,
+                                   laser="OME ExcitationWavelength"))
+            else:
+                missing.append(dict(channel=k, field="excitation", reason="no OME ExcitationWavelength"))
+        out.append(rec)
+    return dict(channels=out, lasers=lasers, meta=dict(source="OME-XML only"), missing=missing)
+
+
+def detection_windows(row: dict, st, chans: list, acfg: dict, lif_occurrence: int = 0) -> dict:
+    ext = os.path.splitext(str(row.get("path", "")))[1].lower()
+    if ext == ".lif":
+        return lif_windows(row["path"], str(row.get("name")), lif_occurrence, chans, acfg)
+    if ext == ".vsi":
+        return cellsens_windows(row, st, chans, acfg)
+    return ome_windows(st, chans)
+
+
+# ---------------------------------------------------------------------------
+# figures
+# ---------------------------------------------------------------------------
+def _label(r):
+    s = f"ch{r['channel']:02d} {r.get('name') or 'unnamed'}"
+    d = (r.get("dye") or "").replace("Leica/", "")
+    return s + (f" | {d}" if d else "")
+
+
+def windows_figure(base, win, out_dir, acfg, versions, common_side):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    import pandas as pd
+    lo_ax, hi_ax = acfg["spectral"]["axis_nm"]
+    rows = win["channels"]
+    stem = os.path.join(out_dir, f"{base}__spectral_windows")
+    off_axis = []
+    # FLIM auxiliary channels (no display colour) take the colour of the FL
+    # channel recorded by the same detector, so one detector = one colour
+    det_col = {r.get("detector"): r.get("colour") for r in rows if r.get("role") == "FL" and r.get("colour")}
+    rows = [dict(r, colour=r.get("colour") or det_col.get(r.get("detector"))) for r in rows]
+    with an.style():
+        fig, ax = plt.subplots(figsize=(6.6, 0.9 + 0.32 * max(1, len(rows))))
+        for i, r in enumerate(rows):
+            y = len(rows) - 1 - i
+            col = an.chan_colour(r, i)
+            if r.get("band_begin_nm") is not None:
+                b0, b1 = r["band_begin_nm"], r["band_end_nm"]
+                c0, c1 = max(b0, lo_ax), min(b1, hi_ax)
+                ls = "-" if r["band_confidence"] == "exact" else "--"
+                ax.add_patch(Rectangle((c0, y - 0.36), c1 - c0, 0.72, facecolor=col, alpha=0.35, edgecolor=col,
+                                       lw=0.9, ls=ls))
+                ax.text(min(c1 + 3, hi_ax - 1), y, f"{b0:.0f}\u2013{b1:.0f} nm" + (" \u2192" if b1 > hi_ax else ""),
+                        va="center", ha="left" if c1 + 60 < hi_ax else "right", fontsize=6)
+            else:
+                txt = ("transmitted light: no emission band" if r["band_confidence"] == "not_applicable"
+                       else "band not in vendor metadata (listed)")
+                ax.text((lo_ax + hi_ax) / 2, y, txt, va="center", ha="center", fontsize=6, style="italic",
+                        color=an.NEUTRAL)
+        seen = set()
+        for l in win["lasers"]:
+            wl = l.get("wavelength_nm")
+            if wl is None:
+                continue
+            key = (wl, l.get("sequence"))
+            if key in seen:
+                continue
+            seen.add(key)
+            pct = l.get("intensity_percent")
+            lab = f"{wl:g} nm" + (f" ({pct:.3g} %)" if pct is not None else "")
+            if win["meta"].get("n_sequences", 1) > 1:
+                lab += f" seq {l.get('sequence')}"
+            if lo_ax <= wl <= hi_ax:
+                ax.axvline(wl, color="#333333", lw=1.0, ls=(0, (3, 1.5)))
+                ax.text(wl, len(rows) - 0.45, lab, rotation=90, va="bottom", ha="center", fontsize=6)
+            else:
+                off_axis.append(lab)
+        if off_axis:
+            ax.text(1.0, 1.02, "Excitation outside axis (e.g. multiphoton): " + ", ".join(off_axis),
+                    transform=ax.transAxes, ha="right", va="bottom", fontsize=6)
+        ax.set_xlim(lo_ax, hi_ax)
+        ax.set_ylim(-0.6, len(rows) - 0.4)
+        ax.set_yticks(range(len(rows)))
+        ax.set_yticklabels([_label(r) for r in rows][::-1])
+        ax.set_xlabel("Wavelength (nm)")
+        n_on = sum(1 for l in win["lasers"] if l.get("wavelength_nm") is not None)
+        ax.set_title("Detection windows (boxes) and excitation lines (dashed) recorded at acquisition", loc="left",
+                     pad=14 if off_axis else 4)
+        notes = []
+        if not n_on:
+            notes.append("excitation wavelengths not recorded in the metadata (listed in spectral_missing.csv)")
+        if any(r.get("band_confidence") in ("inferred_validated", "master_setting_only") for r in rows):
+            notes.append("dashed outline: band inferred from the light-path filter name or the master setting "
+                         "(see CSV band_source)")
+        if notes:
+            import textwrap
+            nt = "; ".join(notes)
+            ax.text(0.0, -0.22 - 0.02 * max(0, 6 - len(rows)), textwrap.fill(nt[0].upper() + nt[1:] + ".", 120),
+                    transform=ax.transAxes, fontsize=6, ha="left", va="top", color=an.NEUTRAL)
+        desc = (f"{base}: detection windows from {win['meta'].get('source')}; solid box = band read directly, "
+                "dashed box = band inferred/validated or from the master setting (see CSV band_source); "
+                "lasers with intensity > threshold drawn as dashed lines.")
+        files = an.save_figure(fig, stem, f"{base} detection windows", desc, versions)
+        plt.close(fig)
+    recs = [dict(record="detection_band", **r) for r in rows] + \
+           [dict(record="excitation_line", channel="", **{k: v for k, v in l.items()}) for l in win["lasers"]]
+    csvp = an.write_csv(pd.DataFrame(recs), stem + ".csv")
+    an.write_json(dict(common_side, figure=files, csv=csvp, kind="spectral_windows", metadata=win["meta"],
+                       missing=win["missing"], off_axis_excitation=off_axis), stem + ".json")
+    return dict(series=base, file=files[1], kind="spectral_windows", channel="all", scale_bar_um="",
+                notes="wavelength diagram (no image panel)")
+
+
+def comparability(rows: list) -> tuple:
+    """(flag, differing attributes) for channels in one profile."""
+    keys = ("detector", "detector_type", "detector_mode", "gain", "exposure_s", "excitation", "sequence")
+    diff = [k for k in keys if len({json.dumps(r.get(k), default=str) for r in rows}) > 1]
+    return bool(diff), [PLAIN.get(k, k) for k in diff]
+
+
+PLAIN = {"detector": "detector", "detector_type": "detector type", "detector_mode": "detector mode",
+         "gain": "gain", "exposure_s": "exposure time", "excitation": "excitation setting",
+         "sequence": "acquisition sequence"}
+
+
+def emission_profile(base, st, win, per_ch, stats_rows, out_dir, acfg, versions, common_side):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    sp = acfg["spectral"]
+    bg = {r["channel"]: r["background"] for r in stats_rows if r.get("population") == "mip"}
+    use = [r for r in win["channels"] if r["role"] == "FL" and r.get("band_begin_nm") is not None
+           and r["channel"] in per_ch and per_ch[r["channel"]].get("mip") is not None]
+    if len(use) < int(sp["min_channels_for_profile"]):
+        return None, (f"{len(use)} fluorescence channel(s) with a known detection band "
+                      f"(need >= {sp['min_channels_for_profile']})")
+    S = None
+    for r in use:
+        a = per_ch[r["channel"]]["mip"].astype(np.float64) - bg[r["channel"]]
+        S = a if S is None else S + a
+    thr = an.otsu_threshold(S, 256)
+    mask = S > thr
+    n = int(mask.sum())
+    if n == 0:
+        return None, "empty Otsu mask on the channel sum"
+    flag, diff = comparability(use)
+    out = []
+    for r in use:
+        v = per_ch[r["channel"]]["mip"][mask].astype(np.float64) - bg[r["channel"]]
+        out.append(dict(series=base, channel=r["channel"], name=r["name"], dye=r["dye"],
+                        band_begin_nm=r["band_begin_nm"], band_end_nm=r["band_end_nm"],
+                        band_centre_nm=(r["band_begin_nm"] + r["band_end_nm"]) / 2,
+                        band_width_nm=r["band_end_nm"] - r["band_begin_nm"], band_confidence=r["band_confidence"],
+                        background=bg[r["channel"]], mean_bg_subtracted=float(v.mean()), sd=float(v.std()),
+                        n_mask_pixels=n, detector=r.get("detector"), detector_type=r.get("detector_type"),
+                        detector_mode=r.get("detector_mode"), gain=r.get("gain"), exposure_s=r.get("exposure_s"),
+                        excitation=r.get("excitation"), sequence=r.get("sequence"),
+                        directly_comparable=not flag,
+                        comparability_note=("not directly comparable: differ in " + ", ".join(diff)) if flag else
+                        "same detector settings and excitation"))
+    mx = max(abs(o["mean_bg_subtracted"]) for o in out) or 1.0
+    for o in out:
+        o["normalised_mean"] = o["mean_bg_subtracted"] / mx
+        o["normalised_sd"] = o["sd"] / mx
+    stem = os.path.join(out_dir, f"{base}__emission_profile")
+    with an.style():
+        fig, axs = plt.subplots(1, 2, figsize=(6.8, 2.8), gridspec_kw=dict(wspace=0.35))
+        for k, (ycol, ecol, ax) in enumerate((("mean_bg_subtracted", "sd", axs[0]),
+                                              ("normalised_mean", "normalised_sd", axs[1]))):
+            for i, o in enumerate(out):
+                col = an.chan_colour(next(r for r in use if r["channel"] == o["channel"]), i)
+                ax.errorbar(o["band_centre_nm"], o[ycol], xerr=o["band_width_nm"] / 2, yerr=o[ecol], fmt="o",
+                            color=col, ms=4, lw=0.9, capsize=2,
+                            mfc="white" if o["band_confidence"] != "exact" else col)
+                ax.annotate(f"ch{o['channel']:02d}" + (f" {o['dye'].replace('Leica/', '')}" if o["dye"] else ""),
+                            (o["band_centre_nm"], o[ycol]), textcoords="offset points", xytext=(4, 4), fontsize=6)
+            ax.axhline(0, color=an.NEUTRAL, lw=0.5)
+            ax.set_xlabel("Detection-band centre (nm); bar = band width")
+            ax.set_xlim(*sp["axis_nm"])
+            ax.margins(y=0.15)
+        axs[0].set_ylabel("Mean \u2212 background in mask (raw counts)")
+        axs[1].set_ylabel("Normalised to largest channel mean")
+        axs[0].set_title(f"Channel emission profile, n = {n} mask pixels", loc="left")
+        axs[1].set_title("Normalised", loc="left")
+        if not any(json.loads(o["excitation"] or "[]") for o in out):
+            diff_note = " Excitation not recorded in the metadata."
+        else:
+            diff_note = ""
+        if flag or diff_note:
+            import textwrap
+            fig.text(0.01, -0.04, textwrap.fill(("Not directly comparable: channels differ in " + ", ".join(diff) +
+                     " (recorded in CSV)." if flag else "") + diff_note +
+                     " Error bars: SD across mask pixels (y), half band width (x).", 130), fontsize=6, ha="left", va="top")
+        desc = (f"{base}: background-subtracted mean (+-SD across {n} pixels of the common Otsu mask on the sum "
+                f"of FL channel MIPs, threshold {thr:g}) per channel at its detection-band centre. Open markers: "
+                "band inferred/validated or from master setting.")
+        files = an.save_figure(fig, stem, f"{base} emission profile", desc, versions)
+        plt.close(fig)
+    csvp = an.write_csv(pd.DataFrame(out), stem + ".csv")
+    an.write_json(dict(common_side, figure=files, csv=csvp, kind="emission_profile", mask_rule=
+                       "Otsu (256 bins) on sum over FL channels of (MIP - background); mask = sum > threshold",
+                       otsu_threshold=thr, n_mask_pixels=n, projection="per-channel MIP (as intensity analysis)",
+                       directly_comparable=not flag, differing=diff), stem + ".json")
+    return dict(series=base, file=files[1], kind="emission_profile", channel="all", scale_bar_um="",
+                notes=("not directly comparable: " + ", ".join(diff)) if flag else "line/point plot (no image panel)"), ""
+
+
+def analyse_spectral(row, st, chans, per_ch, stats_rows, out_dir, base, cfg, acfg, versions, common_side,
+                     lif_occurrence=0) -> dict:
+    idx, skipped = [], []
+    win = detection_windows(row, st, chans, acfg, lif_occurrence)
+    missing = [dict(series=base, source=row.get("path"), **m) for m in win["missing"]]
+    if win["channels"]:
+        idx.append(windows_figure(base, win, out_dir, acfg, versions, common_side))
+    else:
+        skipped.append(dict(series=base, kind="spectral_windows", channel="", reason="no channel records"))
+    res, why = emission_profile(base, st, win, per_ch, stats_rows, out_dir, acfg, versions, common_side) \
+        if win["channels"] else (None, "no channel records")
+    if res:
+        idx.append(res)
+    else:
+        skipped.append(dict(series=base, kind="emission_profile", channel="", reason=why))
+    return {"index": idx, "skipped": skipped, "missing": missing}

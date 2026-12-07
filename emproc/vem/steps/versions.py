@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.vem.steps.versions -- list every saved version of a Dragonfly session found on disk.
+
+Purpose
+    A segmentation usually exists as many dated working copies spread over several folders.
+    This step lists the distinct versions (same file name AND byte size = one version), where
+    their copies are, and the container magic and format number in each file header, so that
+    later steps can choose which versions to decode. File contents beyond the first 12 bytes
+    are not read.
+
+Inputs (configuration section `versions`)
+    roots            list of folders to walk (read-only). A root that is not a readable directory
+                     makes the step return 1; folders below a root that cannot be read are listed
+                     in versions_errors.csv and do not fail this step (the step `inventory`
+                     fails on them)
+    name_contains    substring (case-insensitive) that a session file name must contain;
+                     only files ending in ".ORSSession" are considered
+    backup_marker    optional; folders whose path contains this text are counted as backup
+                     copies (columns copies_outside_backup, only_in_backup)
+    damaged_marker   optional; folders whose path contains this text are flagged in the column
+                     in_corrupt_folder
+Outputs (<work_dir>/versions/)
+    session_history.csv   one row per distinct version, oldest first: name, GiB, modified
+                          (earliest modification time among the copies), copies,
+                          copies_outside_backup, only_in_backup, in_corrupt_folder, magic,
+                          format, read_from
+    versions_errors.csv   one row per root or folder that could not be walked: path, error
+                          (the OS message); written on every run, empty when nothing failed
+Notes
+    "modified" is the file-system time and can be the time of a copy, not of the last save.
+    Header layout: see emproc.vem.caifz.read_caifz_index. A magic other than CAIFZ means the reader
+    (step `session_read`) cannot open that version. The header is read from a copy outside the
+    backup folders when one exists.
+How to run
+    python -m emproc.vem --config <yaml> --steps versions
+Runtime: scales with the number of files under the roots (metadata plus 12 bytes per session).
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import datetime as dt
+import os
+
+import pandas as pd
+
+from emproc.vem.caifz import describe_magic
+
+HISTORY_COLUMNS = ["name", "GiB", "modified", "copies", "copies_outside_backup", "only_in_backup",
+                   "in_corrupt_folder", "magic", "format", "read_from"]
+
+
+def read_header(path: str) -> tuple[str, str]:
+    """Return (magic, format) from the first 12 bytes.
+
+    The magic is "CAIFZ" (5 bytes) or "ORSZ" (4 bytes; the fifth byte of such a file is data, not
+    part of the magic); any other start is shown with non-printable bytes as \\xNN."""
+    try:
+        with open(path, "rb") as fh:
+            h = fh.read(12)
+    except OSError as e:
+        return "UNREADABLE", type(e).__name__
+    if h[:5] == b"CAIFZ" or h[:4] == b"ORSZ":
+        magic = h[:5].decode("ascii") if h[:5] == b"CAIFZ" else "ORSZ"
+    else:
+        magic = describe_magic(h[:5].split(b"\0")[0])
+    ver = h[8:12]
+    return magic, ver.decode("ascii") if ver.isdigit() else "0x" + ver.hex()
+
+
+def run(cfg) -> int:
+    """Write session_history.csv and versions_errors.csv. Returns 1 if a configured root cannot be walked, else 0."""
+    key = cfg.require("versions", "name_contains").lower()
+    backup = cfg.get("versions", "backup_marker")
+    damaged = cfg.get("versions", "damaged_marker")
+    rows, errors, bad_roots = [], [], []
+    for root in cfg.require("versions", "roots"):
+        if not os.path.isdir(root):
+            errors.append((root, "root is not a readable directory"))
+            bad_roots.append(root)
+            continue
+        # onerror records unreadable folders instead of dropping them; one that is the root itself fails the step
+        def on_error(e, root=root):
+            errors.append((str(e.filename), str(e)))
+            if os.path.normcase(os.path.abspath(str(e.filename))) == os.path.normcase(os.path.abspath(root)):
+                bad_roots.append(root)
+        for dirpath, _dirs, files in os.walk(root, onerror=on_error):
+            for name in files:
+                if name.lower().endswith(".orssession") and key in name.lower():
+                    full = os.path.join(dirpath, name)
+                    st = os.stat(full)
+                    rows.append(dict(path=full, name=name, bytes=st.st_size,
+                                     modified=dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                                     in_backup=bool(backup) and backup in dirpath,
+                                     in_corrupt=bool(damaged) and damaged in dirpath))
+    files = pd.DataFrame(rows, columns=["path", "name", "bytes", "modified", "in_backup", "in_corrupt"])
+    out_rows = []
+    for (name, size), g in files.groupby(["name", "bytes"]):
+        g = g.sort_values(["in_backup", "path"])            # read the header from a copy outside the backup folders if one exists
+        in_backup = g.in_backup.astype(bool)
+        magic, fmt = read_header(g.path.iloc[0])
+        out_rows.append(dict(name=name, GiB=round(size / 2**30, 2), modified=g.modified.min(), copies=len(g),
+                             copies_outside_backup=int((~in_backup).sum()), only_in_backup=bool(in_backup.all()),
+                             in_corrupt_folder=bool(g.in_corrupt.any()), magic=magic, format=fmt, read_from=g.path.iloc[0]))
+    hist = pd.DataFrame(out_rows, columns=HISTORY_COLUMNS).sort_values(["modified", "name"]).reset_index(drop=True)
+    out = cfg.out_dir("versions")
+    hist.to_csv(out / "session_history.csv", index=False)
+    pd.DataFrame(errors, columns=["path", "error"]).to_csv(out / "versions_errors.csv", index=False)
+    print(f"session files {len(files)}; distinct versions {len(hist)}; only in backup folders {int(hist.only_in_backup.sum())}")
+    print("magic / format counts:", hist.groupby(["magic", "format"]).size().to_dict())
+    if len(hist):
+        print("modified from", hist.modified.min(), "to", hist.modified.max())
+    print(f"wrote {out / 'session_history.csv'} and versions_errors.csv ({len(errors)} row(s))")
+    if bad_roots:
+        print(f"FAILED: {len(bad_roots)} configured root(s) could not be walked: {bad_roots}")
+        return 1
+    return 0

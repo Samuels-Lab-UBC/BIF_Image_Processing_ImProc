@@ -1,0 +1,314 @@
+# lmproc FLIM analysis: methods
+
+Code: `lmproc/flim.py`, called by the `analyse` step for Leica LAS X acquisitions that hold a raw TCSPC FLIM image.
+Parameters: `config/lmproc/blocks/flim.yaml` (key `flim`); in a run configuration they go under `analysis.flim`.
+`flim.DEFAULTS` is identical to that file (checked by `tests/lmproc/test_flim.py`) and is used for every key the run
+configuration does not set; the block file is a template and is not read automatically (section 8). Every parameter
+value used is written into each figure's JSON sidecar and into `<base>__flim_summary.json`. Tests:
+`tests/lmproc/test_flim.py` (synthetic decays with known lifetimes). Where this text and the code disagree, the code
+is authoritative.
+
+## 1. Data and what can be read
+
+Leica Stellaris FALCON acquisitions (LAS X) are stored in `.lif` with an optional `.lifext`. Each raw TCSPC
+acquisition is a liffile `LifFlimImage` named `<image>/FLIM` (dimensions `CYXH` or `ZCYXH`, H = TCSPC bins). Pulse
+frequency, TCSPC bin width (`ClockPeriod`) and the number of bins are read from each file, never assumed. The FLIM
+analysis results of LAS X are child images of that element.
+
+* **Raw photons are not decoded.** LAS X stores the raw photon stream in its proprietary `LMSRAW` or `LMSCOMPRESSED`
+  formats. liffile does not decode them, Leica has stated that decoding the raw FLIM data from `.lif` is not
+  permitted, and lmproc does not attempt it. Per-pixel raw analysis needs a PicoQuant PTU export from LAS X FLIM/FCS
+  (*Export Raw Data*). `flim.ptu.search_dirs` points lmproc at such exports (file name pattern `ptu.name_pattern`,
+  reader: the optional package `ptufile`). The PTU path has been tested on synthetic data only.
+* **What LAS X stores and lmproc reads (read-only):**
+  * per channel, the whole-image TCSPC decay histogram (`FlimData/LifetimeDecays/RawDataFrequency`, integer photons
+    per bin; bin centres `RawDataStartTime + k·RawDataTimeStep`; `Period`), the LAS X fit model and its parameters with
+    SD (`FitFlim/FitModel`), the fitted curve and residuals, and the IRF calculated by LAS X
+    (`CalculatedInstrumentResponseFunctions`);
+  * per-pixel child maps: `FlimDecayTime`, `FlimAmplitude` and `FlimIntensity` per component, `FlimMeanDecayTime`,
+    `ChiSquare`, IRF shift and background, tail offset, `Fast Flim`, `Phasor Real/Imaginary/Intensity/Mask`, and the
+    `Phasor Plot` image.
+* **Parent links come from the XML element tree.** liffile's `parent_image` resolves a parent by a case-insensitive
+  path match and can attach the children of one image to a differently-cased image of the same name. lmproc maps each
+  child to its nearest enclosing image element with `lmproc.catalog.xml_image_parents` (exact, case-sensitive XML
+  nesting; the rule the catalogue uses; unit test with a synthetic XML).
+* **Units are verified, not assumed.** float16 children carry an `F16` attachment `FactorF32ToF16`; the LAS X internal
+  value is `f16 / factor` (factor 1e9 for time quantities, i.e. stored in ns, internal SI seconds). Each child is
+  compared with the XML statistics (`Minimum`/`Maximum`, SI) of the same `UniqueIdentifier` (`unit_check`, relative
+  tolerance `lasx.unit_check_rtol`); `Fast Flim` is checked against `FastFlimImage/Mean`. The result is written to
+  `<base>__flim_lasx_mapstats.csv` and the sidecars.
+* **Pixel size.** LAS X child images store pixel indices as "metres" (Length = N − 1 m) and are not calibrated; they
+  share the pixel grid of the acquisition. Scale bars use the OME `PhysicalSizeX` of the converted series (argument
+  `um_per_px`), else the acquisition's `RawData/VoxelSizeX`; the source is recorded. When neither exists, no bar is
+  drawn and the reason is stated.
+
+## 2. LAS X results (section A of the module)
+
+These are reported as LAS X results, never as lmproc fits. Conventions checked on every acquisition:
+`FlimMeanDecayTime` is compared with the amplitude-weighted mean Σaᵢτᵢ/Σaᵢ of the stored fit parameters (relative
+difference per channel in `<base>__flim_lasx_fitparams.csv`), and `FlimIntensity_i = aᵢτᵢ/Δt`. When LAS X fixed the
+lifetimes from the whole-image fit and fitted only amplitudes per pixel, the per-pixel `FlimDecayTime i` maps are
+constant; a map whose range (maximum − minimum) is at most 0.1 % of its maximum is titled "constant map" and displayed
+centred on its value ± 1 %. `Fast Flim` is the photon mean arrival time relative to the LAS X offset
+(`FastFlimImage/IntensityOffset`) and is labelled *fast FLIM / mean arrival time, not a fitted lifetime*. The LAS X
+`Phasor Plot` child is rendered as stored (a plot: no scale bar; `lasx.render_phasor_plot`).
+
+Figures per channel: `lasx_meantau` (photon-weighted lifetime map and histogram), `lasx_components` (τᵢ maps with
+brightness = photons; amplitude maps), `lasx_tauhist`, `lasx_fitqc` (χ², IRF shift, IRF background, tail offset),
+`fastflim`. Per acquisition: `lasx_phasorplot`, `lasx_fitparams.csv`, `lasx_mapstats.csv`. Map statistics and
+histograms use pixels with at least `lasx.min_photons_per_pixel` photons (`lasx.hist_bins` bins); the maps themselves
+are not masked.
+
+## 3. Decay-curve fits (section B)
+
+**Histogram.** Source (`fit.source`): `auto` = a PTU export if one is found, else the whole-image decay stored by LAS
+X; `ptu` = require a PTU export; `lasx_stored_decay` = always the stored decay. Raw per-pixel source: the sum over the
+pixels (per z-plane) with at least `fit.mask_min_photons_per_pixel` photons (the unmasked total is also reported),
+streamed in row bands within `max_ram_gb`; `fit.z_mode` = `sum_all_z` sums the planes, `per_z` keeps one decay per
+plane. Stored-decay source: the whole-image decay per channel, which includes every pixel within the LAS X intensity
+thresholds as stored; no lmproc mask can be applied. `fit.fit_window_ns` restricts the fit to a part of the TCSPC
+window (`null` = all bins).
+
+**Model.** Expected photons in bin k (centre t_k, width Δ, times in ns):
+
+μ_k = Σᵢ aᵢ ∫_bin k [P(t; t₀, τᵢ) + r·P(t; t₁, τᵢ)] dt + b
+
+aᵢ is the amplitude of component i in photons per ns at t = t₀ (photons of component i per period = aᵢτᵢ). P is the
+response of a unit-height exponential exp(−t/τ) to a periodic train (period T = 1/f) of IRF pulses. Two IRF models are
+fitted (`fit.irf_models`):
+
+* **gaussian**: unit-area Gaussian with centre t₀ and s.d. σ, both fitted:
+  P_G(t; τ) = Σ_{n ≥ −1} EMG(t − t₀ + nT; τ, σ),
+  EMG(x; τ, σ) = ½·exp(σ²/2τ² − x/τ)·erfc((σ/τ − x/σ)/√2),
+  computed with `erfcx` where its argument is positive. The pulses n ≥ N, with N = max(2, ⌈1 + (σ²/τ + 6√2σ)/T⌉) so
+  that the Gaussian has fully passed (x + NT ≥ σ²/τ + 6√2σ), are summed in closed form,
+  exp(σ²/2τ² − (x + NT)/τ)/(1 − e^{−T/τ}). This is the incomplete-decay (pile-up from earlier pulses) correction
+  1/(1 − e^{−T/τ}) with the IRF wrapped circularly over the period; n = −1 wraps the leading edge of the next pulse.
+* **emg**: the Gaussian convolved with a unit-area one-sided exponential tail exp(−t/τ_IRF)/τ_IRF (τ_IRF fitted; the
+  diffusion tail of hybrid detectors). From exp(−t/τ) ⊛ exp(−t/a)/a = τ/(τ − a)·[exp(−t/τ) − exp(−t/a)] (t ≥ 0),
+  P_E(t; τ) = τ/(τ − τ_IRF)·[P_G(t; τ) − P_G(t; τ_IRF)], exact, with the same periodic wrap. τ = τ_IRF is handled by
+  a relative offset of 1e-4 of τ_IRF. Unit test: agreement with a numerical convolution within a relative tolerance of
+  1e-4.
+
+Bin integrals use `fit.bin_nodes`-point Gauss–Legendre quadrature, so the model is compared with counts per bin, not
+point samples. Bins that LAS X did not record at the end of the period are absent from the likelihood. b is a constant
+background in photons per bin, ≥ 0 (`fit.background`).
+
+**Satellite term.** The optional term (r, t₁: its own amplitude ratio and position, the same IRF shape and decay)
+describes a secondary excitation peak that can appear in non-descanned decays several ns after the main pulse.
+`detect_satellite` accepts bin k as a satellite peak when all of the following hold: k lies at least
+`fit.satellite_min_delay_ns` after the main peak; k is the maximum within ±3 bins; and the rise y_k − y_{k−3} exceeds
+`fit.satellite_z` × √max(y_{k−3}, 1), `fit.satellite_min_rel_height` × the main peak and
+`fit.satellite_min_local_jump` × max(y_{k−3}, 1). The largest such rise is used. `fit.satellite`: `auto` fits every
+model without the term and, when a peak is detected, also with it; `on` always fits both (seeded at the detected peak,
+else 8 ns after the main peak with r = 0.01); `off` never fits it. The cause of such a peak is not determined by the
+fit. When a satellite term is selected, the figure note (also stored per channel in the summary JSON) gives t₁, t₁ − t₀
+and r, followed by an interpretation built only from the excitation lines recorded active in the acquisition's own LAS X
+settings (`recorded_laser_lines`: `LaserLineSetting` with `IntensityDev` > 0 in the main and every sequential
+`ATLConfocalSettingDefinition`; also written to the summary as `recorded_laser_lines`). Two or more recorded lines: a
+possible cause, marked as not established, that pulses of a second recorded line arrive with a time offset, naming the lines and their
+intensities. One recorded line: a note that the recorded settings do not support a second-laser explanation. None: a note
+that no active line is recorded. Nothing about the laser is assumed from the instrument.
+
+**Estimator.** Poisson maximum likelihood (`fit.estimator: poisson_mle`, the only estimator implemented),
+NLL = Σ (μ_k − y_k ln μ_k + ln y_k!). The aᵢ and b enter linearly: for fixed non-linear parameters
+(τᵢ, t₀, σ[, τ_IRF][, r, t₁]) the NLL is convex in them and is minimised exactly (non-negative Poisson regression:
+Neyman-weighted NNLS start, then projected Newton steps). The resulting profile NLL is minimised over the non-linear
+parameters by L-BFGS-B from a deterministic set of τ seeds, the best start is polished by Nelder–Mead, and all
+parameters are then refined jointly by Levenberg–Marquardt / Fisher scoring (`fit.max_iter` iterations per optimiser
+run; stop when the NLL decrease is below `fit.rel_tol` × |NLL|). Components are ordered by lifetime.
+
+τ seeds: τ̄ is the background-corrected mean arrival time after the decay peak, limited to
+[2 × lower τ bound, upper τ bound / 2]. One component: τ̄, 0.3τ̄ and 3τ̄. n components: a log-spaced grid of
+max(`fit.n_starts`, n + 1) values from max(2 × lower bound, τ̄/10) to min(upper bound / 2, 10τ̄); every combination of
+n grid values is a start, evenly thinned (deterministically) to at most `fit.max_starts`. t₀ and σ are seeded from the
+centroid and s.d. of the IRF calculated by LAS X when it is stored (`fit.t0_seed`), else from the steepest rise of the
+decay and `fit.sigma_seed_ns`; τ_IRF from `fit.tau_irf_seed_ns`. The background seed is the median of the bins more
+than 5 × max(σ, bin width) before the t₀ seed (the 2nd percentile of all bins when fewer than three such bins
+exist), at least 0.5 photons per bin. Candidates run in parallel processes (`fit.n_workers`; results are identical to a
+serial run).
+
+**Tail fit (no reconvolution).** For comparison, 1 to 3 exponentials and a background (`fit.tail_models`) are fitted by
+the same Poisson maximum-likelihood procedure to the bins from the data peak + `fit.tail_start_fwhm` × the FWHM of the
+selected fit's IRF to `fit.tail_end_ns` (`null` = the last bin); the window is recorded. Model:
+μ_k = Σᵢ aᵢ ∫ [E(t; t₀, τᵢ) + r·E(t; t₁, τᵢ)] dt + b, with E(t; t_o, τ) = exp(−((t − t_o) mod T)/τ)/(1 − e^{−T/τ})
+(periodic correction kept). t₀ and, if the selected fit has one, the satellite (r, t₁) are fixed to the selected
+reconvolution fit, and bins in [t₁ − e₀·FWHM, t₁ + e₁·FWHM] are excluded ((e₀, e₁) =
+`fit.tail_satellite_exclusion_fwhm`). The tail fit does not use the IRF shape, so it is insensitive to IRF-model error
+but loses the information in the rising edge (short components are poorly determined).
+
+**Uncertainties.** Cov = (Jᵀ diag(1/μ) J)⁻¹ (inverse Fisher information; J = Jacobian of μ by central differences) at
+the optimum; statistical SE = √diag (columns `<x>_se`). Every quantity is also reported with a systematics-aware SE
+`<x>_se_sys` = SE × √χ²_red when χ²_red > 1 (= SE otherwise), a standard inflation that treats model error as extra
+variance; it is not a substitute for a correct model and is not configurable. Derived quantities, with SE by the delta
+method: fractional amplitudes αᵢ = aᵢ/Σa, intensity fractions fᵢ = aᵢτᵢ/Σaτ, τ_amp = Σαᵢτᵢ, τ_int = Σaᵢτᵢ²/Σaᵢτᵢ.
+
+**Goodness of fit and model choice.** Pearson χ² = Σ(y − μ)²/μ, χ²_red = χ²/(n − k); weighted residuals
+(y − μ)/√μ are plotted for the selected fit and the selected tail fit. Deviance, AIC = 2k + 2·NLL,
+AICc = AIC + 2k(k + 1)/(n − k − 1) and BIC = k ln n + 2·NLL are reported for every candidate. Candidates:
+`fit.irf_models` × `fit.models` × the satellite options above. A candidate is *valid* if it converged; no τ, σ or τ_IRF
+lies within `fit.bound_rtol` (relative) of a bound (an EMG fit whose τ_IRF runs to its lower bound has collapsed to the
+nested Gaussian model and is reported invalid, `at bound: tauirf_ns`); for two or more components every
+αᵢ/SE(αᵢ) ≥ `fit.min_amplitude_z`; and every ratio τᵢ₊₁/τᵢ ≥ `fit.min_tau_ratio`. Among valid candidates ordered by the
+number of free parameters k, a candidate with more parameters replaces the current choice only if it lowers the
+criterion by at least `fit.delta_criterion_min`; candidates with equal k compete on the criterion alone. The reported
+model uses `fit.criterion` (AIC); the BIC choice is reported alongside (`selected_bic`). Fits with fewer than
+`fit.min_photons` photons or χ²_red outside `fit.chi2_red_range` are flagged **poor** in the CSV and the figure; they
+are reported, not hidden.
+
+**Sub-bin rule.** Any fitted component with τᵢ < `fit.sub_bin_factor` × the TCSPC bin width is not resolved by the
+histogram. The fit is then flagged `resolution_flag = unresolved (sub-bin)`, τ_int is its headline lifetime, and τ_amp
+is still reported but marked `tau_amp_status = unstable` (a sub-bin, IRF-like component can dominate the amplitudes
+while carrying few photons, so τ_amp follows it while τ_int does not). Otherwise the headline is
+`fit.headline_default` (τ_amp). Both are always reported. Every candidate and every tail fit is listed in
+`<base>__flim_fits.csv` with τᵢ, aᵢ, αᵢ, τ_amp, τ_int (both SEs), χ²_red, AIC, BIC and the photon count.
+
+## 4. Phasor (section C)
+
+g + is = Σ_k (y_k − b) e^{iωt_k} / Σ_k (y_k − b), ω = 2πf, harmonic `phasor.harmonic` (1), computed by phasorpy
+`phasor_from_signal(axis=H, sample_phase=ωt_k)` at the bin-centre phases (no assumption that the bins span exactly one
+period). b is the fitted background of the selected fit when `phasor.subtract_background_summed` is true (summed decay
+only; per-pixel phasors are not background-subtracted).
+
+**Calibration without a reference dye** (`phasor.calibration`). For an IRF-convolved periodic decay the phasor is the
+product of the IRF phasor and the decay phasor. lmproc divides by the phasor of the IRF of the *selected* fit
+(Gaussian or EMG, including the satellite term) passed through the identical binning and recorded window (phase φ_IRF,
+modulation m_IRF): rotate by −φ_IRF and scale by 1/m_IRF (phasorpy `phasor_transform`). The analytic values are
+reported alongside: φ = ωt₀ and m = exp(−ω²σ²/2) for the Gaussian IRF; for the EMG IRF, φ = ωt₀ + arctan(ωτ_IRF) and
+m = exp(−ω²σ²/2)/√(1 + ω²τ_IRF²). Apparent lifetimes: τ_φ = S/(ωG), τ_m = √(1/(G² + S²) − 1)/ω (phasorpy
+`phasor_to_apparent_lifetime`). They are labelled *apparent / phasor-derived*; the fitted values of section 3 are the
+reported lifetimes.
+
+**Per-pixel phasors.** From raw histograms when a raw source exists. Otherwise the LAS X per-pixel
+`Phasor Real/Imaginary` maps are used, after a frame check: their photon-weighted mean (weights `Phasor Intensity`,
+photons per pixel) must equal the raw (uncalibrated) phasor of the stored whole-image decay within a distance of
+`phasor.frame_check_tol` (frame `raw`). lmproc then applies its own IRF calibration. If the check fails (frame
+`undetermined`), no per-pixel phasor is reported and the reason is recorded. Median filter: phasorpy `phasor_filter_median`, `phasor.median_size` ×
+`phasor.median_size`, `phasor.median_repeat` repetition(s); threshold ≥ `phasor.min_photons_per_pixel` photons after
+filtering (phasorpy `phasor_threshold`). Outputs: photon-weighted 2-D phasor histogram (`phasor.hist_bins` bins) with
+the universal semicircle, the summed-decay phasor (+) and the fitted τᵢ positions (o); τ_φ and τ_m maps with scale
+bars; their photon-weighted histograms; `<base>__flim_phasor.csv`.
+
+## 5. Display rules
+
+Lifetime maps: colour linear between the photon-weighted percentiles `display.tau_percentiles` of the pixels with at
+least `lasx.min_photons_per_pixel` photons; brightness linear in photons from 0 to the `display.intensity_percentile`
+percentile, clipped; no gamma or other non-linear adjustment. Panels are block-binned so that the longer side is at
+most `display.max_px` (photons summed, lifetimes photon-weighted), stated in each sidecar; scale bars by
+`lmproc/scalebar.py` with the binning factor. Colour maps `display.tau_cmap` (viridis) and `display.map_cmap` (magma),
+perceptually uniform and colour-blind safe. PNG at `display.dpi` and vector PDF; font sizes `display.font_sizes`
+(base, legend, tick, pt); Author metadata "Reilly Perovich, ORCID 0009-0002-2767-9060". Every plotted number is in a CSV
+beside the figure; the JSON sidecar holds the source identity (SHA-256 of `<absolute lif path>::<image path>`, size,
+modification time), the parameters, the software versions and the git tree id of `lmproc/`.
+
+## 6. Assumptions and limitations
+
+1. **No measured IRF and no reference dye.** The IRF is modelled (Gaussian or EMG, parameters fitted to the sample
+   decay itself), so the IRF and short lifetimes are partly degenerate. With 10⁶ photons or more in a decay, residual
+   model error, not counting noise, can dominate χ²_red, and fits are then flagged poor. The phasor calibration
+   inherits the same assumption.
+2. **No per-pixel raw analysis from `.lif` alone** (raw photon formats not decoded): decay fits are whole-image per
+   channel with the LAS X thresholds as stored; no lmproc intensity mask; no per-z fits of `ZCYXH` stacks (LAS X
+   stores only the stack-summed decay). Per-pixel phasors then come from the LAS X raw-frame phasor maps.
+3. **LAS X model settings are known only as far as the XML stores them** (model name, number of components, fit
+   window, parameter types, χ²). The LAS X weighting, IRF model and optimiser are not documented in the file, so LAS X
+   and lmproc values are not expected to agree exactly.
+4. Multiphoton non-descanned channels can contain second-harmonic generation and scattered excitation (zero
+   lifetime, IRF-shaped), and biological samples contain autofluorescent compounds; the exponential components are
+   empirical descriptors, not assignments to fluorophores.
+5. Dead time and pile-up of several photons per pulse are not modelled (LAS X stores photons-per-pulse histograms,
+   which can be checked).
+6. The module reads Leica LAS X FLIM data only.
+
+## 7. Outputs
+
+Per FLIM acquisition and channel, in `<session folder>/analysis/` (prefix `<base>__`): the LAS X figures of section 2,
+`flim_fit_ch<k>` (selected reconvolution fit, selected tail fit, residuals), `flim_fits.csv` (every candidate),
+`flim_phasor*` figures and `flim_phasor.csv`, `flim_lasx_fitparams.csv`, `flim_lasx_mapstats.csv`, and
+`flim_summary.json` (parameters, selections, sources). A channel without a stored decay gets a row with the reason in
+`<work_dir>/reports/analysis_skipped.csv`. After a run, `python -m lmproc.tools.qa_full_run --config <pipeline.yaml>`
+writes `reports/flim_fit_summary.csv` (one row per acquisition × channel × fit type, with quality, resolution flag and
+headline lifetime ± both SEs).
+
+## 8. Parameters
+
+Values are the defaults of `flim.DEFAULTS` (identical to `config/lmproc/blocks/flim.yaml`). To change one for a run,
+set it in the run configuration under `analysis.flim` (for example `analysis: {flim: {fit: {n_workers: 1}}}`); keys
+that are not set keep these values. Sub-blocks are merged one level deep.
+
+| Key (under `flim`) | Default | Meaning |
+|---|---|---|
+| `max_ram_gb` | `8.0` | RAM budget (GB) for streaming raw per-pixel histograms and reading large LAS X child images |
+| `display.max_px` | `1024` | longer side of image panels after block binning (px) |
+| `display.intensity_percentile` | `99.5` | upper end of the linear photon brightness scale (percentile) |
+| `display.tau_percentiles` | `[2.0, 98.0]` | photon-weighted percentiles that bound the lifetime colour scale |
+| `display.tau_cmap` | `viridis` | colour map of lifetime maps |
+| `display.map_cmap` | `magma` | colour map of amplitude, chi-square and QC maps and of the phasor histogram |
+| `display.dpi` | `300` | PNG resolution (dpi); PDFs are vector |
+| `display.font_sizes` | `[8, 7, 6]` | base, legend and tick font sizes (pt) |
+| `lasx.min_photons_per_pixel` | `10` | pixels with fewer photons are left out of map statistics, histograms and colour ranges |
+| `lasx.hist_bins` | `100` | bins of the LAS X map histograms |
+| `lasx.unit_check_rtol` | `0.02` | relative tolerance of the unit check against the XML statistics |
+| `lasx.render_phasor_plot` | `true` | render the LAS X Phasor Plot child as stored |
+| `fit.source` | `auto` | decay source: auto, ptu or lasx_stored_decay |
+| `fit.models` | `[1, 2, 3]` | numbers of exponential components fitted |
+| `fit.satellite` | `auto` | satellite term: auto, on or off |
+| `fit.satellite_min_rel_height` | `0.001` | satellite rise must exceed this × the main peak |
+| `fit.satellite_min_local_jump` | `0.3` | satellite rise must exceed this × the value 3 bins earlier |
+| `fit.satellite_min_delay_ns` | `1.5` | satellite searched only this long after the main peak (ns) |
+| `fit.satellite_z` | `5.0` | satellite rise must exceed this × √(counts 3 bins earlier) |
+| `fit.irf_models` | `[gaussian, emg]` | IRF models fitted |
+| `fit.tau_irf_seed_ns` | `0.1` | seed of the EMG tail τ_IRF (ns) |
+| `fit.tau_irf_bounds_ns` | `[0.003, 2.0]` | bounds of τ_IRF (ns) |
+| `fit.n_workers` | `6` | parallel processes for the candidate fits (results do not depend on it) |
+| `fit.tail_models` | `[1, 2, 3]` | numbers of components of the tail fits |
+| `fit.tail_start_fwhm` | `5.0` | tail window starts this many IRF FWHM after the data peak |
+| `fit.tail_end_ns` | `null` | end of the tail window (ns); null = last bin |
+| `fit.tail_satellite_exclusion_fwhm` | `[3.0, 5.0]` | (e₀, e₁): bins in [t₁ − e₀·FWHM, t₁ + e₁·FWHM] excluded from the tail fit |
+| `fit.t0_seed` | `lasx_calculated_irf` | t₀/σ seed: lasx_calculated_irf (else steepest rise) |
+| `fit.sigma_seed_ns` | `0.08` | σ seed when no LAS X IRF is stored (ns) |
+| `fit.sigma_bounds_ns` | `[0.005, 1.0]` | bounds of the IRF s.d. σ (ns) |
+| `fit.tau_bounds_ns` | `[0.01, 50.0]` | bounds of every τᵢ (ns) |
+| `fit.background` | `true` | fit a constant background b ≥ 0 (photons per bin) |
+| `fit.bin_nodes` | `4` | Gauss–Legendre nodes per TCSPC bin |
+| `fit.fit_window_ns` | `null` | [start, end] of the fitted TCSPC window (ns); null = all bins |
+| `fit.estimator` | `poisson_mle` | poisson_mle (the only estimator implemented) |
+| `fit.n_starts` | `6` | size of the log-spaced τ seed grid |
+| `fit.max_starts` | `10` | maximum number of seed combinations (evenly thinned) |
+| `fit.max_iter` | `400` | iterations per optimiser run |
+| `fit.rel_tol` | `1e-09` | LM stop: NLL decrease < rel_tol × |NLL| |
+| `fit.criterion` | `aic` | model-selection criterion: aic, bic or aicc |
+| `fit.delta_criterion_min` | `10.0` | a model with more parameters must lower the criterion by at least this |
+| `fit.min_amplitude_z` | `2.0` | αᵢ/SE(αᵢ) must be at least this (two or more components) |
+| `fit.min_tau_ratio` | `1.15` | τᵢ₊₁/τᵢ must be at least this |
+| `fit.bound_rtol` | `0.01` | τ, σ or τ_IRF within this relative distance of a bound makes a fit invalid |
+| `fit.min_photons` | `10000` | fewer photons in the decay: quality poor |
+| `fit.chi2_red_range` | `[0.8, 1.5]` | χ²_red outside this range: quality poor |
+| `fit.sub_bin_factor` | `0.5` | τᵢ below this × the bin width: unresolved (sub-bin) |
+| `fit.headline_default` | `tau_amp` | headline lifetime when no component is sub-bin |
+| `fit.mask_min_photons_per_pixel` | `20` | raw per-pixel source: photons per pixel and z-plane needed to enter the summed decay |
+| `fit.z_mode` | `sum_all_z` | raw per-pixel source: sum_all_z or per_z |
+| `phasor.harmonic` | `1` | harmonic of the laser repetition frequency |
+| `phasor.median_size` | `3` | median filter size (pixels, square) |
+| `phasor.median_repeat` | `1` | median filter repetitions |
+| `phasor.min_photons_per_pixel` | `20` | photon threshold after filtering |
+| `phasor.subtract_background_summed` | `true` | subtract the fitted background from the summed decay before its phasor |
+| `phasor.calibration` | `fitted_gaussian_irf` | calibration by the phasor of the fitted IRF of the selected fit (no reference dye) |
+| `phasor.frame_check_tol` | `0.01` | tolerance of the LAS X phasor frame check (phasor distance) |
+| `phasor.hist_bins` | `256` | bins per axis of the 2-D phasor histogram |
+| `ptu.search_dirs` | `[]` | folders searched read-only for PTU exports |
+| `ptu.name_pattern` | `{image_path_safe}.ptu` | PTU file name pattern ({image_path_safe}, {lif_stem}) |
+
+## References
+
+- O'Connor DV, Phillips D (1984) Time-correlated Single Photon Counting. Academic Press, London.
+  doi:10.1016/B978-0-12-524140-3.X5001-1
+- Becker W (2005) Advanced Time-Correlated Single Photon Counting Techniques. Springer, Berlin.
+  doi:10.1007/3-540-28882-1
+- Digman MA, Caiolfa VR, Zamai M, Gratton E (2008) The phasor approach to fluorescence lifetime imaging analysis.
+  Biophys J 94:L14–L16. doi:10.1529/biophysj.107.120154
+- Akaike H (1974) A new look at the statistical model identification. IEEE Trans Autom Control 19:716–723.
+  doi:10.1109/TAC.1974.1100705
+- Schwarz G (1978) Estimating the dimension of a model. Ann Stat 6:461–464. doi:10.1214/aos/1176344136
+
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060

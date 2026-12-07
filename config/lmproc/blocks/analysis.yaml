@@ -1,0 +1,70 @@
+# lmproc analysis block (STEP 'analyse'; lmproc/analysis.py, lmproc/spectral.py,
+# lmproc/flim.py). Loaded by `python -m lmproc ... --steps analyse` from
+#   cfg['analysis_config'] (path relative to the repo) or, by default, this file;
+# keys under `analysis:` in the run config override keys here (deep merge).
+# Every value below is copied into each figure's JSON sidecar.
+# Default location (lmproc.analysis.settings): config/lmproc/blocks/analysis.yaml of this repository.
+# Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+analysis:
+  # null = write into each session folder of output_root:
+  #   <output_root>/<session>/analysis/<base>__<kind>.{png,pdf,csv,json}
+  # a path = same layout under that root (used for development runs that must
+  # not write next to read-only data).
+  output_root: null
+  # Combined PDF per micrograph (lmproc/combine.py):
+  #   <session>/<combined_dir>/<base>__analysis_ALL.pdf, a sibling of tif/png/meta/analysis that holds
+  #   only the combined PDFs. Inputs are read from analysis/ only, never from this folder.
+  combined_dir: analysis_ALL
+  # Image panels are block-averaged (mean of f x f pixels, f integer) to at most
+  # this many pixels on the long side, FOR THE FIGURE ONLY; the scale bar uses
+  # the OME pixel size x render bin x f. Statistics use full-resolution data.
+  figure_panel_max_px: 1024
+
+  intensity:
+    # Projection shown in the MIP panel and used for background, Otsu mask and
+    # 'mip' statistics: 'z_and_t' = MIP over Z and T for time series (over Z
+    # for stacks); 'z_t0' = MIP over Z at the first time point.
+    projection: 'z_and_t'
+    # Vertical lines on the histogram (percentiles of ALL voxels; numpy
+    # 'inverted_cdf', exact from integer histograms).
+    percentiles: [1, 50, 99, 99.99]
+    # Percentiles written to <base>__intensity_stats.csv.
+    table_percentiles: [0.1, 1, 5, 25, 50, 75, 95, 99, 99.9, 99.99]
+    # Integer histograms are exact; for PLOTTING they are summed into equal
+    # integer-width bins so that at most this many bins are drawn (CSV = drawn bins).
+    histogram_max_bins: 1024
+    float_bins: 256           # float images: histogram/Otsu bins
+    # Background per detector class (lmproc.analysis.detector_class):
+    #   camera           cellSens .vsi (sCMOS ORCA-Fusion): camera offset estimated
+    #                    as the 1st percentile of the channel MIP
+    #   photon_counting  Leica HyD photon counting: 0 (no offset in counting mode)
+    #   integrating      PMT / analogue integration: 1st percentile of the MIP
+    #   unknown          1st percentile of the MIP
+    # The 1st percentile of the MIP is always reported too (mip_p1).
+    background:
+      camera:          {method: 'mip_percentile', percentile: 1.0}
+      photon_counting: {method: 'constant', value: 0.0}
+      integrating:     {method: 'mip_percentile', percentile: 1.0}
+      unknown:         {method: 'mip_percentile', percentile: 1.0}
+    # Channels that are not intensities (Leica MeanArrivalTime, unit s): not
+    # analysed here, listed in analysis_skipped.csv (FLIM track).
+    skip_channel_types: ['MeanArrivalTime']
+    z_profile_percentile: 99.0
+    # QA flag (not a filter): an Otsu mask smaller than this fraction of the MIP
+    # pixels is flagged in intensity_stats.csv (otsu_flag) and in the index notes
+    # (e.g. sCMOS hot pixels dominating the threshold). The statistics are still
+    # reported, never hidden.
+    otsu_min_mask_fraction: 0.001
+
+  spectral:
+    axis_nm: [350, 800]                 # wavelength axis of the window diagram and profile
+    min_channels_for_profile: 2         # emission profile needs >= this many FL channels with a band
+    laser_min_intensity_percent: 0.0    # LIF laser line counts as ON when IntensityDev > this (%)
+    # cellSens light-path element names: band-pass 'B<centre>/<width>' and
+    # dichroic 'D<line>/<line>...'
+    cellsens_band_regex: '^B(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)$'
+    cellsens_dichroic_regex: '^D\d+(?:/\d+)+'
+
+  # Passed unchanged to lmproc.flim.analyse_lif_flim(lif_path, image_path,
+  # out_dir, base, cfg, um_per_px) - parameters owned by the FLIM track.
+  flim: {}

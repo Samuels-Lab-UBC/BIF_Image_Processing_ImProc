@@ -1,0 +1,140 @@
+# lmproc: light-microscopy arm
+
+Version 1.0.0. Lossless, verified conversion of light-microscopy vendor files to OME-TIFF, documented PNG renders
+with calibrated scale bars, per-micrograph intensity, spectral-metadata and FLIM analysis, run reports, and a
+second-level quality-control subpackage (`lmproc.qc`). Written for Evident cellSens `.vsi`/`.ets` files from the
+IXplore SpinSR and Leica LAS X `.lif` files from the Stellaris 8 DIVE, and usable for any format Bio-Formats
+reads. Tests run offline on synthetic data that they generate themselves.
+
+Instrument and format notes: [../docs/INSTRUMENTS.md](../docs/INSTRUMENTS.md).
+
+## What it does
+
+`lmproc` catalogues every file under the source folders, converts each acquisition to an OME-TIFF whose planes are
+proven identical to the vendor decode, renders PNGs for viewing, analyses each converted image, and writes tables that
+document what was done and what was not. Each task is a named step.
+
+![lmproc workflow](../docs/lmproc/figures/workflow.png)
+
+| Step | What it does | Main output |
+|---|---|---|
+| `catalog` | Classifies every file; finds duplicates by content; reads dimensions, pixel sizes, channel roles and colours and acquisition dates from the vendor metadata; proposes output folder names for a person to confirm | `catalog_files.csv`, `catalog_series.csv`, `<config_dir>/sessions.csv`, duplicate, exclusion and date-issue tables |
+| `convert` | Writes each series as a zlib-compressed OME-TIFF with every vendor key; verifies every plane by SHA-256 with tifffile and Bio-Formats and the OME-XML against the schema | `tif/<base>.ome.tif`, `meta/<base>.conversion.json`, `meta/<base>.original_metadata.json`, `meta/<base>.proj.npz` |
+| `render` | Linear-range PNGs of the projections: merges and single channels, a calibrated scale bar on every PNG | `png/<base>__<variant>.png`, `display_ranges.csv`, `scale_bars.csv`, `scale_bar_missing.csv` |
+| `analyse` | Intensity statistics and figures, detection windows and coarse emission profile, FLIM (LAS X maps, decay-curve fits, phasor); then `combine`: one PDF per micrograph | `analysis/<base>__<kind>.{pdf,png,csv,json}`, `analysis_ALL/<base>__analysis_ALL.pdf`, `reports/analysis_index.csv` |
+| `report` | Tables of everything that was converted, skipped, corrected or duplicated, and a generated methods paragraph | `reports/conversion_log.csv`, `worked_up_images.csv`, `worked_up_images_not_ok.csv`, `channel_table.csv`, `metadata_corrections.csv`, `summary.json`, `METHODS_batch_conversion.md` |
+
+| Tool | What it does | Output |
+|---|---|---|
+| `python -m lmproc.tools.qa_full_run --config <pipeline.yaml>` | After a run: every series converted and analysed, every PNG and image panel with a scale bar, FLIM fit summary | `reports/qa_series_status.csv`, `qa_scale_bars.csv`, `flim_fit_summary.csv`, `qa_summary.json` |
+| `python -m lmproc.tools.crosscheck_lif --catalog <work_dir>/catalog_series.csv --out <csv>` | Decodes every plane of every `.lif` series to convert with Bio-Formats and with liffile and compares SHA-256 | the `--out` table |
+
+`lmproc.qc` (`python -m lmproc.qc <step>`; `python -m lmproc.qc --list-steps`) checks a processed archive against
+reference images that the study names in three input tables ([INPUT_SCHEMA.md](../docs/lmproc/qc/INPUT_SCHEMA.md);
+methods: [METHODS.md](../docs/lmproc/qc/METHODS.md); configuration template `config/lmproc/qc/qc.example.yaml`):
+
+| QC step | What it does |
+|---|---|
+| `validate` | checks the input tables of a QC folder (files, columns, ids, vocabulary) |
+| `intensity-metrics` | per-image, per-channel metrics, tissue mask, exact histograms |
+| `dup-hash` | SHA-1 of the pixel array of every OME-TIFF; sets of identical images |
+| `dup-apply` | applies the study's duplicate decisions to table 04 (repeatable) |
+| `intensity-flags` | thresholds from the assigned references, flags, leave-one-out, alternative definitions |
+| `intensity-report` | consistency checks and `INTENSITY_METHODS.md` |
+| `flim-flags` | FLIM evidence, baseline, shift, consistency with published lifetimes, flags |
+| `review-select` | draws the coded sets of the blinded visual review (round 1 or 2) |
+| `review-sheets` | renders the blinded contact sheets (round 1 or 2) |
+| `consolidate` | one row per item with every flag and the visual score |
+| `avg-thumbnails` | caches small per-channel projections |
+| `avg-build` | averaged-analysis PDF and CSV per sampling date × instrument family × treatment |
+| `avg-summary` | cross-date summary report and workflow model |
+| `references` | tables of published lifetimes and spectra (offline by default) |
+
+Full description, outputs and limits: [docs/lmproc/WORKFLOW.md](../docs/lmproc/WORKFLOW.md).
+Analysis methods: [docs/lmproc/ANALYSIS_METHODS.md](../docs/lmproc/ANALYSIS_METHODS.md),
+[docs/lmproc/FLIM_METHODS.md](../docs/lmproc/FLIM_METHODS.md).
+Current state and roadmap: [docs/lmproc/HANDOVER.md](../docs/lmproc/HANDOVER.md).
+
+## What it guarantees
+
+| Guarantee | How |
+|---|---|
+| Sources are read-only | source folders are only read; `output_root` is excluded from the scan; outputs go under `output_root`, `work_dir` and `config_dir` only |
+| Lossless conversion, proven | the SHA-256 of every plane, taken as Bio-Formats decodes it, must equal the SHA-256 of the same plane read back from the OME-TIFF by tifffile and by Bio-Formats; dtype and values are never changed |
+| All vendor metadata kept | every vendor key/value Bio-Formats parses is stored as OME `OriginalMetadata` and in `<base>.original_metadata.json` |
+| Metadata corrections are explicit | empty OME fields are filled from vendor keys, non-empty fields are not overwritten; the one correction, the cellSens emission-wavelength offset of Bio-Formats 8.0.0 (wavelengths shifted by one channel when a transmitted-light channel comes first), is applied only when the channel counts match; every change is listed in `metadata_corrections.csv` |
+| Valid OME | the OME-XML is validated against the OME schema before a file is accepted |
+| Failures cannot pass as good | a file that fails a check is renamed `<base>.FAILED.ome.tif` |
+| Resumable | verified series and analysed series are skipped on a re-run unless `--force`; files that would be replaced are moved to `_superseded/` |
+| Duplicates by content | identical copies are found by SHA-256 of their pixel-bearing files or decoded planes, not by name; one canonical copy is converted |
+| No invented dates | dates come from the file metadata (UTC converted to the configured time zone); an undated series is held (`hold:NODATE`) unless it can inherit from its parent acquisition or a single-date container |
+| Calibrated scale bar on every PNG | from the OME pixel size × the PNG binning factor; a PNG without a calibration has no bar and is listed with the reason |
+
+## Install (once per machine)
+
+```bat
+conda env create -f environment-lmproc.yml
+conda activate lmproc
+python -m unittest discover -s tests/lmproc
+```
+
+All commands are run from the repository root. The tests (249: 183 for the core package, 66 for `lmproc.qc`) use
+synthetic inputs that they generate themselves; no microscope data are needed. The Bio-Formats round-trip tests need
+Java and the Bio-Formats jar from the environment and are skipped without them. `lmproc/bf.py` finds both in the conda
+environment; the environment variables `LMPROC_BF_JAR` and `LMPROC_JVM` point it elsewhere.
+
+If Python is started in safe-path mode (environment variable `PYTHONSAFEPATH` set, or option `-P`), the current folder
+is not searched for packages and `python -m lmproc` reports "No module named lmproc". Set `PYTHONPATH` to the
+repository root in that case (`set PYTHONPATH=%CD%` in `cmd`, `$env:PYTHONPATH = (Get-Location).Path` in PowerShell).
+
+## Run
+
+1. Copy `config/lmproc/pipeline.example.yaml` to a location **outside this repository** and fill in every
+   `<placeholder>` (`sources`, `output_root`, `work_dir`, `config_dir`, and `timezone`: the IANA time-zone name of
+   the site where the instruments run, in which acquisition dates are taken).
+2. Catalogue, then review the proposed folder names:
+   ```bat
+   python -m lmproc --config <your pipeline.yaml> --steps catalog
+   ```
+   Open `<config_dir>/sessions.csv`, fill in `organism_confirmed` (and `description_confirmed` where the proposal is
+   wrong) and run `catalog` again; confirmed rows are kept on every re-run.
+3. Convert, render, analyse and report:
+   ```bat
+   python -m lmproc --config <your pipeline.yaml> --steps convert,render,analyse,report
+   python -m lmproc.tools.qa_full_run --config <your pipeline.yaml>
+   ```
+   Options: `--limit N` (first N series, for a trial run), `--match "<regex>"` (sources whose path matches),
+   `--match-base "<regex>"` (series whose output base name matches, for single series of a multi-series `.lif`),
+   `--force` (redo series already verified or analysed), `--combine` (with `--steps analyse`: only rebuild the
+   combined PDFs). Without `--steps` all five steps run.
+4. Read the exit code, `<work_dir>/run.log` and `<work_dir>/reports/`: 0 = every requested step ran and no series
+   failed; 1 = at least one series failed (counts per step in `run.log`; the series are listed in `conversion_log.csv`
+   and `analysis_skipped.csv`) or an exception stopped the run; 2 = wrong command line or configuration (unknown step
+   name, misspelt or unknown key, placeholder, output folder inside the repository), nothing started.
+
+### Configuration notes
+
+- `naming.organisms`, `naming.description_keep_tokens`, `naming.organism_names` and
+  `constructs.primary_label_prefixes` are empty by default; with them empty, every organism proposal is `Xx` and no
+  label counts as primary. The study supplies its own vocabulary in its copy of the configuration.
+- The command line refuses a configuration that still holds a template placeholder (a value beginning with
+  `<name>`), and a `work_dir`, `output_root`, `config_dir` or `analysis.output_root` inside the repository.
+- A relative `config_dir` is resolved against the folder of the configuration file.
+- Analysis parameters come from `config/lmproc/blocks/analysis.yaml` (`analysis_config: null`); keys under `analysis:`
+  in the run configuration override them. FLIM parameters are `lmproc.flim.DEFAULTS`, identical to
+  `config/lmproc/blocks/flim.yaml`; override them under `analysis.flim`.
+- The configuration used, the command line and the software versions (with `git_tree_lmproc`, the git tree id of the
+  `lmproc/` folder) are written to `<work_dir>/run_config.used.yaml` on every run.
+
+## Before every pull request
+
+```bat
+python -m unittest discover -s tests/lmproc
+python -m unittest discover -s tests/improc -t .
+python -m unittest discover -s tests/tools -t .
+```
+
+Maintainers also run the private-reference check, `python tools/check_private_refs.py --denylist <file kept outside
+this repository>`, before merging. Its term list is private, so contributors cannot run it and do not need to.
+
+Credit: Reilly Perovich (https://orcid.org/0009-0002-2767-9060).

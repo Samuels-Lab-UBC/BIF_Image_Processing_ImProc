@@ -1,0 +1,44 @@
+# SEmProc (emproc.sem) pipeline configuration -- TEMPLATE.
+#
+# Copy this file to a folder OUTSIDE the repository, replace every <placeholder>, then run from the
+# repository root:
+#     python -m emproc.sem --config <your copy> --steps all
+# The command line refuses this file unchanged (placeholders), unknown keys, wrong values, a
+# work_dir inside the repository and a work_dir that overlaps a source folder (exit code 2).
+# Sections and keys may be omitted; the values shown are the defaults.
+# Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+
+# Folders scanned recursively for SEM micrographs. They are opened read-only.
+sources:
+  - <data-root>
+
+# Folder that receives every output (one sub-folder per step). Must be outside the repository and
+# must not overlap a source folder.
+work_dir: <work-dir>
+
+# Glob patterns matched against each file's path relative to its source, with '/' separators
+# (fnmatch rules: '*' also matches '/'). Matching files are not listed at all.
+exclude_globs: []
+
+catalog:
+  hash: sha256                                  # only sha256 is implemented
+  sidecar_encodings: [utf-16, utf-8, cp1252]    # encodings accepted for Hitachi [SemImageFile] sidecars
+
+databar:
+  method: auto                                  # auto = detect burned-in bars (WORKFLOW.md); none = do not detect
+
+convert:
+  compression: zlib                             # zlib | none (both lossless)
+  write_original_metadata: true                 # every vendor key as an OME MapAnnotation
+
+render:
+  max_px: 2048                                  # longer side of the valid-region PNG (integer block mean above it)
+  scale_bar_fraction: [0.10, 0.25]              # scale bar length between these fractions of the field width
+  series: [1, 2, 5]                             # mantissas of the scale-bar lengths (x 10^k)
+
+analyse:
+  noise: mad_highpass                           # robust noise sigma (MAD of a 3 x 3 high-pass residual)
+  sharpness: laplacian_var                      # variance of the Laplacian
+  stripe: row_fft                               # row-stripe index from the row-mean power spectrum
+
+report: {}                                      # no keys

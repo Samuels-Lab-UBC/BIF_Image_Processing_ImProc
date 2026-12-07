@@ -1,0 +1,491 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+Tests for STEP 'analyse' (lmproc/analysis.py, lmproc/spectral.py, the CLI
+step) on SYNTHETIC data with known ground truth only.
+
+    conda activate lmproc
+    python -m unittest discover -s tests/lmproc -p test_analysis.py -v   # this file (repository root)
+    python -m unittest discover -s tests/lmproc -v                       # every lmproc test
+
+Covered
+  A  exact statistics: percentiles = numpy 'inverted_cdf' (uint16, int16,
+     float32), mean, SD; saturation value from SignificantBits / dtype
+  B  Otsu threshold: bimodal separation; equals skimage.threshold_otsu on
+     integer input when scikit-image is installed
+  C  z-stack OME-TIFF (tifffile writer, single TiffData + DimensionOrder):
+     n voxels, min/max, saturated fraction, z-profile means and z in um,
+     background = 1st percentile of the MIP (camera rule), mean above
+     background in the Otsu mask, calibrated scale bar (length/um_per_px)
+  D  time series: time from Plane DeltaT, bleaching ratio last/first
+  E  uncalibrated image: no scale bar, reason in analysis_index notes
+  F  RGB (colour camera): histograms only, no image panel
+  G  spectral: LIF XML band lookup (Spectro and Spectro_RLD, master-only
+     flag for sequence > 0), laser lines; cellSens light-path band accepted
+     only when validated, ambiguous -> missing; emission profile means
+  H  FLIM hook: module missing -> 'flim: not available'; a provided
+     analyse_lif_flim is called with the documented arguments
+  I  CLI run_analyse: index/skipped tables, resume (skip), --force keeps
+     the previous outputs in _superseded/, every image panel has a bar or reason
+  J  figure metadata: Author = Reilly Perovich ORCID in PDF and PNG
+None of these tests needs Java.
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import argparse
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+import xml.etree.ElementTree as ET
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, REPO)
+
+from lmproc import analysis as an  # noqa: E402
+from lmproc import spectral as spx  # noqa: E402
+
+VERSIONS = {"lmproc": "test", "git_commit": None, "git_tree_lmproc": "test"}
+
+
+def base_cfg(tmp):
+    import yaml
+    with open(os.path.join(REPO, "config", "lmproc", "pipeline.example.yaml"), encoding="utf8") as fh:
+        cfg = yaml.safe_load(fh)
+    cfg.update(output_root=tmp, work_dir=os.path.join(tmp, "_pipeline"))
+    return cfg
+
+
+def write_ome(path, data, axes, photometric=None, **md):
+    import tifffile
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tifffile.imwrite(path, data, ome=True, photometric=photometric, metadata={"axes": axes, **md})
+
+
+def row_for(tmp, base, path="raw/img.vsi", chans=None, folder="2030_01_01_Ab_test", **kw):
+    out_tif = os.path.join(tmp, folder, "tif", base + ".ome.tif")
+    r = dict(out_tif=out_tif, out_base=base, out_folder=folder, path=path, series=0, name=base,
+             channels=json.dumps(chans or []), series_class="raw", action="convert")
+    r.update(kw)
+    return r
+
+
+class TestStats(unittest.TestCase):
+    def test_percentiles_exact(self):
+        rng = np.random.default_rng(1)
+        for dt_, a in ((np.uint16, rng.integers(0, 4096, 50_001).astype(np.uint16)),
+                       (np.int16, rng.integers(-300, 300, 10_007).astype(np.int16)),
+                       (np.float32, rng.normal(10, 3, 9_999).astype(np.float32))):
+            h = an.Hist(dt_)
+            h.add(a[:5000])
+            h.add(a[5000:])
+            pc = [0.1, 1, 25, 50, 99, 99.99]
+            s = h.stats(pc)
+            self.assertEqual(s["n"], a.size)
+            for p in pc:
+                self.assertAlmostEqual(s["percentiles"][p], float(np.percentile(a, p, method="inverted_cdf")),
+                                       places=4, msg=f"{dt_} P{p}")
+            self.assertAlmostEqual(s["mean"], float(a.astype(np.float64).mean()), places=3)
+            self.assertAlmostEqual(s["sd"], float(a.astype(np.float64).std()), places=3)
+
+    def test_saturation_value(self):
+        self.assertEqual(an.saturation_value(np.uint16, 12)[0], 4095.0)
+        self.assertEqual(an.saturation_value(np.uint16, None)[0], 65535.0)
+        self.assertEqual(an.saturation_value(np.uint8, 8)[0], 255.0)
+        self.assertIsNone(an.saturation_value(np.float32, None)[0])
+
+    def test_otsu(self):
+        rng = np.random.default_rng(2)
+        a = np.concatenate([rng.normal(100, 5, 5000), rng.normal(1000, 20, 1000)]).astype(np.uint16)
+        t = an.otsu_threshold(a)
+        # every empty bin between the modes gives the same partition; like
+        # skimage, the first maximising bin (top of the lower mode) is returned
+        self.assertEqual(int((a > t).sum()), 1000)
+        try:
+            from skimage.filters import threshold_otsu
+        except ImportError:
+            self.skipTest("scikit-image not installed")
+        img = a.reshape(60, 100)
+        self.assertEqual(t, float(threshold_otsu(img)))
+
+
+class TestIntensity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = base_cfg(self.tmp)
+        self.acfg = an.settings(self.cfg, REPO)
+
+    def _zstack(self):
+        Z, Y, X = 4, 64, 80
+        d = np.zeros((Z, 2, Y, X), np.uint16)
+        for z in range(Z):
+            d[z, 0] = 100 + 10 * z                     # background rises 10 counts per plane
+            d[z, 0, 10:30, 10:40] = 1000               # bright object (600 px)
+            d[z, 1] = 50
+        d[0, 0, 0, :5] = 4095                          # 5 saturated voxels (12-bit)
+        base = "zs"
+        r = row_for(self.tmp, base, chans=[dict(index=0, name="GFP", role="FL", colour="green"),
+                                           dict(index=1, name="mCh", role="FL", colour="red")])
+        write_ome(r["out_tif"], d, "ZCYX", PhysicalSizeX=0.5, PhysicalSizeY=0.5, PhysicalSizeZ=2.0,
+                  SignificantBits=12, Channel={"Name": ["GFP", "mCh"]})
+        return r, d
+
+    def test_zstack(self):
+        r, d = self._zstack()
+        res = an.analyse_series(r, self.cfg, VERSIONS, self.acfg)
+        out = an.analysis_dir(r, self.acfg)
+        st = pd.read_csv(os.path.join(out, "zs__intensity_stats.csv"))
+        a0 = st[(st.channel == 0) & (st.population == "all_voxels")].iloc[0]
+        self.assertEqual(a0.n_pixels, d[:, 0].size)
+        self.assertEqual(a0["max"], 4095)
+        self.assertEqual(a0.saturated_n, 5)
+        self.assertAlmostEqual(a0.saturated_fraction, 5 / d[:, 0].size)
+        self.assertEqual(a0.saturation_value, 4095)
+        m0 = st[(st.channel == 0) & (st.population == "mip")].iloc[0]
+        # MIP background = 130 (last plane) everywhere outside the object; P1 = 130
+        self.assertEqual(m0.background, 130)
+        self.assertEqual(m0.otsu_mask_n_pixels, 600 + 5)         # object + saturated voxels (z=0 row)
+        exp = (600 * 1000 + 5 * 4095) / 605 - 130
+        self.assertAlmostEqual(m0.mean_above_background_in_mask, exp, places=6)
+        zp = pd.read_csv(os.path.join(out, "zs__z_profile.csv"))
+        z0 = zp[zp.channel == 0].sort_values("z_index")
+        np.testing.assert_allclose(z0.z_um, [0, 2, 4, 6])
+        np.testing.assert_allclose(z0["mean"], [d[z, 0].mean() for z in range(4)])
+        idx = pd.DataFrame(res["index"])
+        img = idx[idx.kind == "intensity"]
+        self.assertEqual(len(img), 2)
+        self.assertTrue((img.scale_bar_um.astype(float) > 0).all())
+        with open(os.path.join(out, "zs__ch00_intensity.json"), encoding="utf8") as fh:
+            side = json.load(fh)
+        sb = side["display"]["scale_bar"]
+        # 80 px wide x 0.5 um = 40 um; 15 % target = 6 um -> nice length 5 um = 10 px
+        self.assertEqual(sb["scale_bar_um"], 5.0)
+        self.assertAlmostEqual(sb["scale_bar_px"], 10.0)
+        self.assertEqual(side["nonlinear_adjustment"], "none")
+        for k in ("zs__ch00_intensity.pdf", "zs__ch00_intensity.png", "zs__ch00_intensity.csv",
+                  "zs__z_profile.png", "zs__z_profile.pdf", "zs__spectral_windows.png", "zs__analysis.json"):
+            self.assertTrue(os.path.exists(os.path.join(out, k)), k)
+
+    def test_metadata_author(self):
+        r, _ = self._zstack()
+        an.analyse_series(r, self.cfg, VERSIONS, self.acfg)
+        out = an.analysis_dir(r, self.acfg)
+        from PIL import Image
+        with Image.open(os.path.join(out, "zs__ch00_intensity.png")) as im:
+            author = im.info.get("Author", "")
+        self.assertIn("Reilly Perovich", author)
+        self.assertIn("0009-0002-2767-9060", author)
+        with open(os.path.join(out, "zs__ch00_intensity.pdf"), "rb") as fh:
+            pdf = fh.read()
+        self.assertIn(b"Reilly Perovich", pdf)
+
+    def test_timeseries(self):
+        T = 5
+        d = np.zeros((T, 1, 32, 32), np.uint16)
+        for t in range(T):
+            d[t, 0] = 200 * (0.8 ** t)                 # bleaching: ratio 0.8^4
+        r = row_for(self.tmp, "ts", chans=[dict(index=0, name="GFP", role="FL", colour="green")])
+        write_ome(r["out_tif"], d, "TCYX", PhysicalSizeX=1.0, PhysicalSizeY=1.0,
+                  Plane={"DeltaT": [2.0 * t for t in range(T)]})
+        an.analyse_series(r, self.cfg, VERSIONS, self.acfg)
+        tp = pd.read_csv(os.path.join(an.analysis_dir(r, self.acfg), "ts__t_profile.csv"))
+        np.testing.assert_allclose(tp.time_s, [0, 2, 4, 6, 8])
+        m = [float(np.floor(200 * 0.8 ** t)) for t in range(T)]     # uint16 truncation
+        np.testing.assert_allclose(tp["mean"], m)
+        self.assertAlmostEqual(tp.bleach_ratio_last_first_raw.iloc[0], m[-1] / m[0])
+
+    def test_uncalibrated(self):
+        d = (np.arange(40 * 50).reshape(1, 40, 50) % 300).astype(np.uint16)
+        r = row_for(self.tmp, "nocal", chans=[dict(index=0, name="GFP", role="FL", colour="green")])
+        write_ome(r["out_tif"], d, "CYX")
+        res = an.analyse_series(r, self.cfg, VERSIONS, self.acfg)
+        img = [x for x in res["index"] if x["kind"] == "intensity"]
+        self.assertEqual(len(img), 1)
+        self.assertEqual(img[0]["scale_bar_um"], "")
+        self.assertIn("no scale bar", img[0]["notes"])
+        self.assertIn("uncalibrated", img[0]["notes"])
+
+    def test_rgb(self):
+        rng = np.random.default_rng(3)
+        d = rng.integers(0, 256, (30, 40, 3)).astype(np.uint8)
+        r = row_for(self.tmp, "bf", chans=[dict(index=0, name="RGB", role="RGB", colour=None)])
+        write_ome(r["out_tif"], d, "YXS", photometric="rgb", PhysicalSizeX=1.0, PhysicalSizeY=1.0)
+        res = an.analyse_series(r, self.cfg, VERSIONS, self.acfg)
+        kinds = {x["kind"] for x in res["index"]}
+        self.assertIn("rgb_histogram", kinds)
+        self.assertNotIn("intensity", kinds)
+        st = pd.read_csv(os.path.join(an.analysis_dir(r, self.acfg), "bf__intensity_stats.csv"))
+        self.assertEqual(st.n_pixels.tolist(), [1200, 1200, 1200])
+        self.assertAlmostEqual(st[st.name == "G"]["mean"].iloc[0], float(d[..., 1].mean()))
+
+
+def lif_xml():
+    """Minimal LAS X-like image element: Trans PMT, HyD S 2 (internal band),
+    HyD NDD 1 (Spectro_RLD band), sequence 1 with a detector whose band is only
+    in the master setting."""
+    x = """<Element Name="img"><Data><Image>
+      <ImageDescription><Channels>
+        <ChannelDescription><ChannelProperty><Key>DetectorName</Key><Value>Trans PMT</Value></ChannelProperty>
+           <ChannelProperty><Key>SequentialSettingIndex</Key><Value>0</Value></ChannelProperty></ChannelDescription>
+        <ChannelDescription><ChannelProperty><Key>DetectorName</Key><Value>HyD S 2</Value></ChannelProperty>
+           <ChannelProperty><Key>DyeName</Key><Value>Leica/mStayGold</Value></ChannelProperty>
+           <ChannelProperty><Key>ChannelType</Key><Value>PhotonCounting</Value></ChannelProperty>
+           <ChannelProperty><Key>SequentialSettingIndex</Key><Value>0</Value></ChannelProperty></ChannelDescription>
+        <ChannelDescription><ChannelProperty><Key>DetectorName</Key><Value>HyD NDD 1</Value></ChannelProperty>
+           <ChannelProperty><Key>SequentialSettingIndex</Key><Value>1</Value></ChannelProperty></ChannelDescription>
+      </Channels></ImageDescription>
+      <Attachment Name="HardwareSetting">
+        <ATLConfocalSettingDefinition ObjectiveName="25x">
+          <Spectro><MultiBand Channel="2" LeftWorld="499" RightWorld="530"/></Spectro>
+          <Spectro_RLD><MultiBand Channel="1000" LeftWorld="465.4" RightWorld="545.3"/></Spectro_RLD>
+          <AotfList><Aotf><LaserLineSetting LaserLine="488" IntensityDev="6"/>
+                          <LaserLineSetting LaserLine="561" IntensityDev="0"/></Aotf></AotfList>
+          <DetectorList><Detector Name="Trans PMT" Channel="100" ScanType="TLD" Type="PMT"/>
+                        <Detector Name="HyD S 2" Channel="2" ScanType="Internal" Type="HyD" Gain="2.5"
+                                  AcquisitionModeName="PhotonCounting"/>
+                        <Detector Name="HyD NDD 1" Channel="1000" ScanType="RLD" Type="HyD" Gain="10"/></DetectorList>
+        </ATLConfocalSettingDefinition>
+        <LDM_Block_Sequential><LDM_Block_Sequential_List>
+          <ATLConfocalSettingDefinition><AotfList><Aotf><LaserLineSetting LaserLine="488" IntensityDev="6"/></Aotf></AotfList>
+            <DetectorList><Detector Name="Trans PMT" Channel="100" ScanType="TLD"/>
+                          <Detector Name="HyD S 2" Channel="2" ScanType="Internal" Gain="2.5"/></DetectorList>
+          </ATLConfocalSettingDefinition>
+          <ATLConfocalSettingDefinition><AotfList><Aotf><LaserLineSetting LaserLine="920" IntensityDev="9"/></Aotf></AotfList>
+            <DetectorList><Detector Name="HyD NDD 1" Channel="1000" ScanType="RLD" Gain="10"/></DetectorList>
+          </ATLConfocalSettingDefinition>
+        </LDM_Block_Sequential_List></LDM_Block_Sequential>
+      </Attachment></Image></Data></Element>"""
+    return ET.fromstring(x)
+
+
+class FakeLif:
+    def __init__(self, xe, path="img"):
+        self.images = [types.SimpleNamespace(path=path, xml_element=xe, parent_image=None)]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class TestSpectral(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = base_cfg(self.tmp)
+        self.acfg = an.settings(self.cfg, REPO)
+
+    def test_lif_bands(self):
+        import liffile
+        xe = lif_xml()
+        orig = liffile.LifFile
+        liffile.LifFile = lambda p: FakeLif(xe)
+        try:
+            chans = [dict(index=0, name="Trans PMT", role="TL"), dict(index=1, name="HyD S 2", role="FL", colour="green"),
+                     dict(index=2, name="HyD NDD 1", role="FL", colour="red")]
+            w = spx.lif_windows("fake.lif", "img", 0, chans, self.acfg)
+        finally:
+            liffile.LifFile = orig
+        c = {r["channel"]: r for r in w["channels"]}
+        self.assertEqual(c[0]["band_confidence"], "not_applicable")
+        self.assertEqual((c[1]["band_begin_nm"], c[1]["band_end_nm"]), (499.0, 530.0))
+        self.assertEqual(c[1]["dye"], "Leica/mStayGold")
+        # multi-sequence acquisition: LAS X stores Spectro only in the master
+        # setting, so EVERY band is flagged (also for sequence 0)
+        self.assertEqual(c[1]["band_confidence"], "master_setting_only")
+        self.assertEqual((c[2]["band_begin_nm"], c[2]["band_end_nm"]), (465.4, 545.3))
+        self.assertEqual(c[2]["band_confidence"], "master_setting_only")       # sequence 1 has no Spectro
+        self.assertEqual(json.loads(c[1]["excitation"]), [dict(nm=488.0, pct=6.0)])   # 561 at 0 % is off
+        self.assertEqual(json.loads(c[2]["excitation"]), [dict(nm=920.0, pct=9.0)])
+        self.assertEqual(w["missing"], [])
+
+    def _cellsens(self, names, wl):
+        r = row_for(self.tmp, "cs", chans=[dict(index=0, name="GFP SD", role="FL", colour="green"),
+                                           dict(index=1, name="mCh SD", role="FL", colour="red")])
+        md = os.path.join(self.tmp, r["out_folder"], "meta")
+        os.makedirs(md, exist_ok=True)
+        om = {f"Microscope Objective Name #{k + 1:02d}": v for k, v in enumerate(names)}
+        with open(os.path.join(md, "cs.original_metadata.json"), "w") as fh:
+            json.dump({"global": {}, "series": om}, fh)
+        st = types.SimpleNamespace(channels=[dict(emission_nm=wl[0]), dict(emission_nm=wl[1])], planes={})
+        return spx.cellsens_windows(r, st, json.loads(r["channels"]), self.acfg)
+
+    def test_cellsens_validated(self):
+        names = ["UPLSAPO 40x", "Glass", "BF", "B525/50", "B525/50", "D405/488/561/640",
+                 "Glass", "BF", "B617/73", "B525/50", "D405/488/561/640"]
+        w = self._cellsens(names, [508.0, 610.0])
+        b = [(r["band_begin_nm"], r["band_end_nm"]) for r in w["channels"]]
+        self.assertEqual(b, [(500.0, 550.0), (580.5, 653.5)])
+        self.assertTrue(all(r["band_confidence"] == "inferred_validated" for r in w["channels"]))
+        self.assertEqual([m["field"] for m in w["missing"]], ["excitation", "excitation"])
+
+    def test_cellsens_not_validated(self):
+        names = ["UPLSAPO 40x", "Glass", "BF", "B525/50", "B525/50", "D405/488/561/640",
+                 "Glass", "BF", "B617/73", "B525/50", "D405/488/561/640"]
+        w = self._cellsens(names, [700.0, None])          # 700 nm in no band; no wavelength
+        self.assertTrue(all(r["band_begin_nm"] is None for r in w["channels"]))
+        reasons = [m["reason"] for m in w["missing"] if m["field"] == "detection_band"]
+        self.assertEqual(len(reasons), 2)
+        self.assertIn("0 distinct band-passes", reasons[0])
+        self.assertIn("no OME EmissionWavelength", reasons[1])
+
+    def test_emission_profile(self):
+        Y, X = 40, 40
+        mip = {0: np.full((Y, X), 10, np.uint16), 1: np.full((Y, X), 20, np.uint16)}
+        mip[0][5:15, 5:25] = 110          # object: 200 px; ch0 = bg 10 + 100, ch1 = bg 20 + 50
+        mip[1][5:15, 5:25] = 70
+        per_ch = {c: {"mip": m} for c, m in mip.items()}
+        stats = [dict(channel=0, population="mip", background=10.0), dict(channel=1, population="mip", background=20.0)]
+        win = {"channels": [dict(channel=0, name="a", role="FL", colour="green", dye="", band_begin_nm=500.0,
+                                 band_end_nm=550.0, band_confidence="exact", detector="D1", excitation="[]"),
+                            dict(channel=1, name="b", role="FL", colour="red", dye="", band_begin_nm=600.0,
+                                 band_end_nm=650.0, band_confidence="exact", detector="D2", excitation="[]")],
+               "lasers": [], "meta": {}, "missing": []}
+        out = os.path.join(self.tmp, "ep")
+        os.makedirs(out)
+        r, why = spx.emission_profile("ep", None, win, per_ch, stats, out, self.acfg, VERSIONS, {})
+        self.assertEqual(why, "")
+        df = pd.read_csv(os.path.join(out, "ep__emission_profile.csv"))
+        self.assertEqual(df.n_mask_pixels.tolist(), [200, 200])
+        np.testing.assert_allclose(df.mean_bg_subtracted, [100, 50])
+        np.testing.assert_allclose(df.sd, [0, 0])
+        np.testing.assert_allclose(df.normalised_mean, [1.0, 0.5])
+        np.testing.assert_allclose(df.band_centre_nm, [525, 625])
+        self.assertFalse(df.directly_comparable.any())               # different detectors
+        self.assertIn("detector", df.comparability_note.iloc[0])
+
+
+class TestFlimHook(unittest.TestCase):
+    def test_missing_and_present(self):
+        tmp = tempfile.mkdtemp()
+        orig = an.flim_images_of
+        an.flim_images_of = lambda p, n, o=0: ["img/FLIM"]
+        saved = sys.modules.pop("lmproc.flim", None)
+        try:
+            import lmproc
+            had = hasattr(lmproc, "flim")
+            if had:
+                saved_attr = lmproc.flim
+                delattr(lmproc, "flim")
+            sys.modules["lmproc.flim"] = None                       # import -> ImportError
+            res = an.run_flim_hook(dict(path="x.lif", name="img"), tmp, "b", {"flim": {}}, 0.5)
+            self.assertEqual(res["skipped"][0]["reason"], "flim: not available")
+            calls = []
+            fake = types.ModuleType("lmproc.flim")
+
+            def analyse_lif_flim(lif_path, image_path, out_dir, base, cfg, um_per_px):
+                calls.append((lif_path, image_path, out_dir, base, cfg, um_per_px))
+                return [dict(file="f.png", kind="flim_phasor", channel=1, scale_bar_um=20, notes="ok")]
+            fake.analyse_lif_flim = analyse_lif_flim
+            sys.modules["lmproc.flim"] = fake
+            lmproc.flim = fake
+            res = an.run_flim_hook(dict(path="x.lif", name="img"), tmp, "b", {"flim": {"k": 1}}, 0.5)
+            self.assertEqual(calls, [("x.lif", "img/FLIM", tmp, "b", {"k": 1}, 0.5)])
+            self.assertEqual(res["index"][0]["kind"], "flim_phasor")
+            self.assertEqual(res["index"][0]["scale_bar_um"], 20)
+        finally:
+            an.flim_images_of = orig
+            sys.modules.pop("lmproc.flim", None)
+            import lmproc
+            if hasattr(lmproc, "flim"):
+                delattr(lmproc, "flim")
+            if saved is not None:
+                sys.modules["lmproc.flim"] = saved
+
+
+    def test_skipped_records_routed(self):
+        """A flim.py record carrying 'skipped' (no decay histogram) goes to
+        analysis_skipped (with its reason), not to the figure index."""
+        tmp = tempfile.mkdtemp()
+        orig = an.flim_images_of
+        an.flim_images_of = lambda p, n, o=0: ["img_4/FLIM"]
+        saved = sys.modules.pop("lmproc.flim", None)
+        import lmproc
+        try:
+            fake = types.ModuleType("lmproc.flim")
+            why = "no own decay fit / phasor: LAS X stored no decay histogram (FlimData/LifetimeDecays is empty)"
+
+            def analyse_lif_flim(lif_path, image_path, out_dir, base, cfg, um_per_px):
+                return [dict(file="b__flim_summary.json", kind="flim_summary", channel="", scale_bar_um="", notes="ok"),
+                        dict(file="", kind="flim_decay_fit+phasor", channel=2, scale_bar_um="", skipped=why, notes=why)]
+            fake.analyse_lif_flim = analyse_lif_flim
+            sys.modules["lmproc.flim"] = fake
+            lmproc.flim = fake
+            res = an.run_flim_hook(dict(path="x.lif", name="img_4"), tmp, "b", {"flim": {}}, 0.5)
+            self.assertEqual([r["kind"] for r in res["index"]], ["flim_summary"])
+            self.assertEqual(len(res["skipped"]), 1)
+            sk = res["skipped"][0]
+            self.assertEqual((sk["series"], sk["kind"], sk["channel"]), ("b", "flim_decay_fit+phasor", 2))
+            self.assertEqual(sk["reason"], why)
+            self.assertEqual(sk["flim_image"], "img_4/FLIM")
+        finally:
+            an.flim_images_of = orig
+            sys.modules.pop("lmproc.flim", None)
+            if hasattr(lmproc, "flim"):
+                delattr(lmproc, "flim")
+            if saved is not None:
+                sys.modules["lmproc.flim"] = saved
+
+
+class TestCliAnalyse(unittest.TestCase):
+    def test_run_resume_force(self):
+        from lmproc import cli
+        tmp = tempfile.mkdtemp()
+        cfg = base_cfg(tmp)
+        wd = cfg["work_dir"]
+        os.makedirs(wd)
+        d = np.zeros((3, 1, 32, 48), np.uint16) + 100
+        d[:, 0, 8:16, 8:24] = 900
+        r1 = row_for(tmp, "a1", chans=[dict(index=0, name="GFP", role="FL", colour="green")])
+        write_ome(r1["out_tif"], d, "ZCYX", PhysicalSizeX=0.25, PhysicalSizeY=0.25, PhysicalSizeZ=1.0)
+        md = os.path.join(tmp, r1["out_folder"], "meta")
+        os.makedirs(md, exist_ok=True)
+        with open(os.path.join(md, "a1.conversion.json"), "w") as fh:
+            json.dump({"status": "ok", "plane_sha256": ["x", "y", "z"]}, fh)
+        r2 = row_for(tmp, "a2_not_converted")
+        series = pd.DataFrame([r1, r2])
+        logs = []
+        ns = argparse.Namespace(force=False, match=None, limit=None)
+        cli.run_analyse(ns, cfg, wd, series, series, VERSIONS, logs.append)
+        idx = pd.read_csv(os.path.join(wd, "reports", "analysis_index.csv"))
+        sk = pd.read_csv(os.path.join(wd, "reports", "analysis_skipped.csv"))
+        self.assertIn("not converted", sk[sk.series == "a2_not_converted"].reason.iloc[0])
+        img = idx[idx.kind == "intensity"]
+        # QA rule: every image panel has a scale bar length or a stated reason
+        self.assertTrue(all((str(b) not in ("", "nan")) or ("no scale bar" in str(n))
+                            for b, n in zip(img.scale_bar_um, img.notes)))
+        self.assertIn("z_profile", set(idx.kind))
+        # resume: second run analyses nothing, index rows are kept
+        logs.clear()
+        cli.run_analyse(ns, cfg, wd, series, series, VERSIONS, logs.append)
+        self.assertIn("already analysed 1", logs[-1])
+        idx2 = pd.read_csv(os.path.join(wd, "reports", "analysis_index.csv"))
+        self.assertEqual(len(idx2), len(idx))
+        # --force: re-analysed, previous outputs moved to _superseded (never deleted)
+        ns.force = True
+        cli.run_analyse(ns, cfg, wd, series, series, VERSIONS, logs.append)
+        out = an.analysis_dir(r1, an.settings(cfg, REPO))
+        sup = os.path.join(out, "_superseded")
+        self.assertTrue(os.path.isdir(sup) and any(f.endswith("a1__ch00_intensity.png") for f in os.listdir(sup)))
+
+
+class TestSelectTodo(unittest.TestCase):
+    def test_match_and_match_base(self):
+        """--match filters on source path, --match-base on out_base (both regex, case-insensitive)."""
+        from lmproc import cli
+        todo = pd.DataFrame(dict(path=["a/2030_01_01_Project.lif"] * 3 + ["b/x_Maximum_Z.vsi"],
+                                 out_base=["P__s342_img_4", "P__s425_img_5", "P__s00_img_1", "x__CSMIP"]))
+        self.assertEqual(len(cli.select_todo(todo, None, None)), 4)
+        self.assertEqual(len(cli.select_todo(todo, r"project\.lif$", None)), 3)
+        got = cli.select_todo(todo, r"PROJECT\.lif$", r"_s(342|425)_img_[45]$")
+        self.assertEqual(got.out_base.tolist(), ["P__s342_img_4", "P__s425_img_5"])
+        self.assertEqual(len(cli.select_todo(todo, None, "csmip")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

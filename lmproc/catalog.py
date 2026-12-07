@@ -1,0 +1,1303 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.catalog - STEP 1. Discover, classify and describe every image file.
+
+Reads the source folders (read-only) and writes, into <work_dir>:
+    catalog_files.csv    one row per file found (every extension), with its
+                         class and the reason for it
+    catalog_series.csv   one row per image series: dimensions, dtype, pixel
+                         size, channel table, dates, action (convert / skip:...
+                         / hold:NODATE), output folder and file names
+    access_denied.csv    folders that could not be listed (e.g. ACL denied);
+                         recorded, never treated as absent
+    excluded_paths.csv   folders pruned by exclude_paths / exclude_dir_names
+    duplicates.csv       content-identical copies (and same-relative-path
+                         copies across roots) with the canonical copy used
+    derived_not_reprocessed.csv  edited TIFFs + LAS X derived series, listed
+                         with their parent acquisition, NOT converted
+    folder_date_issues.csv folder-name dates matching no image + NODATE series
+    sessions.csv         (in config_dir) proposed (session folder, date) ->
+                         organism code + description; a human confirms/edits
+                         this file and re-runs `catalog`, which keeps the edits
+    date_crosscheck: name_date_agrees column of catalog_series.csv
+
+FILE CLASSES
+    raw            vendor container with pixel data (.vsi with its .ets
+                   folder, .lif, .oif with its '<name>.oif.files' companion
+                   folder, .oib, .oir, .czi, .nd2)
+    deconvolved    vendor container produced by deconvolution (stem ends with
+                   a configured suffix, e.g. _5ADVMLE, _deconvo)
+    cs_projection  cellSens projection exported as its own .vsi (stem ends
+                   with a configured suffix, default '_Maximum_Z'; pixels are
+                   embedded in the .vsi). Converted losslessly, flagged
+                   __CSMIP (+ __DECON when the projected image is a
+                   deconvolution) and filed with its raw parent.
+    header_only    .vsi whose _<stem>_/stack*/ .ets pixel folder is absent or
+                   holds no full-resolution image (only the cellSens
+                   thumbnail is readable). Listed in missing_pixel_data.csv.
+    duplicate      (a) same CONTENT as another container (SHA-256 of every
+                   pixel-bearing file; lmproc.dedupe) - e.g. backup copies
+                   under the same root; or (b) same relative path under >1
+                   source root (the copy with the most pixel bytes is used).
+                   Never converted; duplicates.csv names the canonical copy.
+                   (c) same PIXEL files, different header (.vsi re-saved by
+                   cellSens: identical .ets; .oif: identical .tif planes);
+                   (d) every convertible series has identical DECODED pixels
+                   in another container (decoded_series_duplicates), or every
+                   LIF image is in another .lif (lif_series_duplicates).
+                   Column duplicate_relation names the rule; a container
+                   whose copy differs in content but sits at the same session
+                   path is KEPT and flagged 'same-session-path-different-
+                   content' (or '...-incomplete-copy' when it lacks pixels).
+    Series-level duplicates (action 'skip:duplicate-series', column
+                   duplicate_of): images of a LAS X project present in another
+                   .lif (pixel memory block SHA-256) and cellSens/FluoView
+                   series with identical decoded planes in another container.
+    derived_tif    .tif/.tiff already exported/edited by a person; listed,
+                   not reprocessed (second-generation images). Classified BY
+                   EXTENSION ONLY (never opened with Bio-Formats), except
+                   the .tif planes inside a FluoView '<name>.oif.files'
+                   folder, which are sidecars of their .oif.
+    unreadable     Bio-Formats could not open it (message recorded)
+    sidecar        .ets (part of a .vsi), .lifext (part of a .lif), every file
+                   of a '<name>.oif.files' folder (part of the .oif)
+    other          everything else (.txt, .db, loose .png/.jpg/.bmp exports
+                   - by extension, not probed)
+
+SESSIONS (column `session`)
+    The first path component below the source root, except that components
+    matching `session_containers` (regular expressions, e.g. '(?i)^backup_')
+    are containers of sessions and are skipped: the session of
+    '<root>/backup_2030_01/2030_01_05_experiment_a/x.vsi'
+    is '2030_01_05_experiment_a' (session_container records the
+    skipped part). `rel_in_session` is the path below the session folder;
+    (session, rel_in_session) identifies "the same file" across copies.
+
+DATES OF OLYMPUS FLUOVIEW FILES
+    FluoView writes no OME AcquisitionDate; '[Acquisition Parameters Common]
+    ImageCaputreDate' (sic) is the LOCAL wall-clock time of the acquisition
+    PC, without a zone. It is used as the local date directly (date_source
+    'metadata(FluoView ImageCaputreDate, local)'); it is never shifted by
+    the UTC -> local conversion applied to cellSens / LAS X stamps.
+
+SERIES CLASSES (column series_class; a .lif file holds many series)
+    lasx_derived   LAS X analysis products stored inside a .lif (LISTED, NOT
+                   CONVERTED; config `lasx_derived`). Rule, from the
+                   LIF XML element tree read with liffile:
+                     1. the image element sits BELOW another image element
+                        (liffile `parent_image` is not None). LAS X stores FLIM
+                        analysis outputs (Intensity, Fast Flim, Standard
+                        Deviation, Phasor *, Flim* fit maps, Pattern Matching
+                        Scatter Plot, IRF ...) as children of the acquisition's
+                        FLIM element; or
+                     2. a top-level image whose name matches
+                        `lasx_derived.name_patterns` (default ' separated' or
+                        ' separated <n>' at the end of the name:
+                        LAS X separation output - Gray channels without any
+                        detector ChannelProperty).
+                   Fallback without liffile structure: a Bio-Formats series
+                   name 'A/B/...' whose first component is another series
+                   of the same file. Parent acquisition = the top-level
+                   ancestor image (rule 1) or the image named by the prefix
+                   (rule 2; recorded as not found when absent).
+    thumbnail      cellSens overview beside a full image (skipped)
+    otherwise the file class.
+
+UNDATED SERIES (never crash, never invent a date)
+    1. LIF child image without AcquisitionDate -> date of its parent
+       acquisition (date_source 'lif-parent-acquisition');
+    2. otherwise, if every dated series of the same container file has the
+       same local date and `undated.inherit_container_date` is true -> that
+       date ('container-file-single-date');
+    3. otherwise acq_local_date stays empty, the series is NOT converted
+       (action 'hold:NODATE' when undated.action = 'hold') and is listed in
+       folder_date_issues.csv with status NODATE.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections import defaultdict
+
+import pandas as pd
+
+from . import channels as ch
+from . import constructs as cons
+from . import dedupe as dd
+from . import naming as nm
+from .bf import Source, start_jvm
+
+VENDOR_EXT = {".vsi", ".lif", ".oif", ".oib", ".oir", ".czi", ".nd2", ".lsm", ".ims"}
+# loose exported images: classified by extension only, never probed
+PICTURE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif"}
+OIF_COMPANION = ".oif.files"
+
+
+def oif_companion_of(path: str) -> str:
+    """'<dir>/<name>.oif' when `path` lies inside '<dir>/<name>.oif.files/', else ''."""
+    parts = re.split(r"[\\/]", path)
+    for i in range(len(parts) - 2, -1, -1):
+        if parts[i].lower().endswith(OIF_COMPANION):
+            return os.sep.join(parts[:i] + [parts[i][: -len(".files")]])
+    return ""
+
+
+def split_session(rel: str, containers=()) -> tuple:
+    """(session, session_container, rel_in_session) for a root-relative path
+    (module doc, SESSIONS). Files directly in the root -> ('', '', rel)."""
+    parts = [p for p in re.split(r"[\\/]", rel) if p]
+    i = 0
+    while i < len(parts) - 1 and any(re.search(rx, parts[i]) for rx in containers):
+        i += 1
+    if i >= len(parts) - 1:
+        return "", os.sep.join(parts[:i]), os.sep.join(parts[i:])
+    return parts[i], os.sep.join(parts[:i]), os.sep.join(parts[i + 1:])
+TIF_EXT = {".tif", ".tiff"}
+
+
+# ---------------------------------------------------------------------------
+def walk_sources(roots: list[str], exclude=(), exclude_dir_names=(), exclude_match: str = "components",
+                 denied: list | None = None, excluded: list | None = None,
+                 session_containers=(), exclude_files=()) -> pd.DataFrame:
+    """
+    One row per file under the source roots. Directories matched by the
+    exclusion rules (lmproc.dedupe.make_excluder: whole-component prefix of
+    `exclude`, or a component named in `exclude_dir_names`) are pruned and
+    appended to `excluded`. Directories that cannot be listed (ACL 'Access is
+    denied', vanished, ...) are appended to `denied` with the OS error - they
+    are reported, never silently treated as absent.
+    """
+    rows = []
+    denied = [] if denied is None else denied
+    excluded = [] if excluded is None else excluded
+    excl = dd.make_excluder(exclude, exclude_dir_names, exclude_match)
+    # single FILES excluded in the configuration (exclude_files; whole-path match,
+    # case-insensitive on Windows); recorded in excluded_paths.csv like folders
+    xfiles = {dd.norm_parts(f): f for f in (exclude_files or []) if f}
+
+    def onerr(e: OSError):
+        denied.append(dict(path=getattr(e, "filename", "") or "", error=f"{type(e).__name__}: {e.strerror or e}",
+                           winerror=getattr(e, "winerror", None), errno=e.errno))
+    for prio, root in enumerate(roots):
+        if not os.path.isdir(root):
+            denied.append(dict(path=root, error="source root not found / not a directory", winerror=None, errno=None))
+            continue
+        for dp, dn, fn in os.walk(root, onerror=onerr):
+            keep = []
+            for d in dn:
+                why = excl(os.path.join(dp, d))
+                if why:
+                    excluded.append(dict(path=os.path.join(dp, d), rule=why))
+                else:
+                    keep.append(d)
+            dn[:] = keep                      # prune excluded trees (output_root lies inside a source)
+            for f in fn:
+                p = os.path.join(dp, f)
+                if xfiles and dd.norm_parts(p) in xfiles:
+                    excluded.append(dict(path=p, rule=f"exclude_files:{xfiles[dd.norm_parts(p)]}"))
+                    continue
+                try:
+                    size = os.path.getsize(p)
+                except OSError:
+                    size = -1
+                rel = os.path.relpath(p, root)
+                sess, cont, ris = split_session(rel, session_containers)
+                rows.append(dict(root=root, root_priority=prio, path=p, rel=rel,
+                                 name=f, ext=os.path.splitext(f)[1].lower(), bytes=size,
+                                 session=sess, session_container=cont, rel_in_session=ris))
+    cols = ["root", "root_priority", "path", "rel", "name", "ext", "bytes", "session",
+            "session_container", "rel_in_session"]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def vsi_pixel_dir(path: str) -> str:
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return os.path.join(os.path.dirname(path), f"_{stem}_")
+
+
+def dir_bytes(d: str) -> int:
+    tot = 0
+    for dp, _, fn in os.walk(d):
+        for f in fn:
+            try:
+                tot += os.path.getsize(os.path.join(dp, f))
+            except OSError:
+                pass
+    return tot
+
+
+def is_deconvolved(stem: str, suffixes: list[str]) -> bool:
+    return any(stem.lower().endswith(s.lower()) for s in suffixes)
+
+
+def raw_parent_stem(stem: str, suffixes: list[str]) -> str:
+    for s in suffixes:
+        if stem.lower().endswith(s.lower()):
+            return stem[: -len(s)]
+    return stem
+
+
+def projection_rule(stem: str, cfg: dict):
+    """cellSens projection: (projected stem, projected-is-deconvolution) or None.
+    Config cs_projection.suffix_regex (default '(?i)_Maximum_Z$')."""
+    pc = cfg.get("cs_projection") or {}
+    if pc.get("enabled", True) is False:
+        return None
+    rx = pc.get("suffix_regex", r"(?i)_Maximum_Z$")
+    m = re.search(rx, stem)
+    if not m:
+        return None
+    target = stem[: m.start()]
+    return target, is_deconvolved(target, cfg["deconvolved_suffixes"])
+
+
+def container_class(stem: str, ext: str, cfg: dict) -> str:
+    """Class of a vendor container that holds pixels (by name rules)."""
+    if ext == ".vsi" and projection_rule(stem, cfg):
+        return "cs_projection"
+    return "deconvolved" if is_deconvolved(stem, cfg["deconvolved_suffixes"]) else "raw"
+
+
+PIXEL_CLASSES = ("raw", "deconvolved", "cs_projection", "header_only")
+
+
+# ---------------------------------------------------------------------------
+def classify_files(df: pd.DataFrame, cfg: dict, cache_csv: str | None = None, log=print) -> pd.DataFrame:
+    """File class + reason for every walked file (module doc, FILE CLASSES).
+    Loose pictures (.tif/.png/.jpg/...) are classified by EXTENSION ONLY."""
+    df = df.copy()
+    if "session_container" not in df:
+        df["session_container"] = ""
+    if "rel_in_session" not in df:
+        df["rel_in_session"] = [r.rel[len(r.session) + 1:] if r.session else r.rel for r in df.itertuples()]
+    dc = cfg.get("duplicates") or {}
+    lifext = dc.get("lif_include_lifext", True)
+    oif_on = (cfg.get("olympus_oif") or {}).get("enabled", True)
+    df["file_class"], df["reason"], df["payload_bytes"] = "other", "", df["bytes"]
+    df["canonical_copy"], df["content_sha256"], df["duplicate_relation"] = "", "", ""
+    for i, r in df.iterrows():
+        stem = os.path.splitext(r["name"])[0]
+        comp = oif_companion_of(r.path) if oif_on else ""
+        if comp:
+            # FluoView companion folder: pixel planes (.tif) + .pty/.roi/.lut/.bmp
+            df.at[i, "file_class"] = "sidecar"
+            df.at[i, "reason"] = f"FluoView companion file of {os.path.basename(comp)} (read via the .oif)"
+        elif r.ext == ".vsi":
+            pdir = vsi_pixel_dir(r.path)
+            pb = dir_bytes(pdir) if os.path.isdir(pdir) else 0
+            df.at[i, "payload_bytes"] = r.bytes + pb
+            if pb == 0:
+                # may still hold embedded pixels (decided when probed)
+                df.at[i, "file_class"], df.at[i, "reason"] = "header_only", "no .ets pixel folder"
+            else:
+                df.at[i, "file_class"] = container_class(stem, r.ext, cfg)
+        elif r.ext == ".oif" and oif_on:
+            df.at[i, "payload_bytes"] = dd.payload_bytes(r.path, lifext)
+            if not os.path.isdir(r.path + ".files"):
+                df.at[i, "file_class"], df.at[i, "reason"] = "header_only", "no .oif.files companion folder"
+            else:
+                df.at[i, "file_class"] = container_class(stem, r.ext, cfg)
+                df.at[i, "reason"] = "Olympus FluoView; pixels in the .oif.files companion folder"
+        elif r.ext in VENDOR_EXT:
+            df.at[i, "payload_bytes"] = dd.payload_bytes(r.path, lifext)
+            df.at[i, "file_class"] = container_class(stem, r.ext, cfg)
+        elif r.ext in TIF_EXT:
+            df.at[i, "file_class"], df.at[i, "reason"] = "derived_tif", "pre-exported/edited TIFF (by extension; not probed)"
+        elif r.ext in PICTURE_EXT:
+            df.at[i, "reason"] = "exported/derived picture (by extension; not probed)"
+        elif r.ext == ".ets":
+            df.at[i, "file_class"], df.at[i, "reason"] = "sidecar", "cellSens pixel file (read via its .vsi)"
+        elif r.ext == ".lifext":
+            df.at[i, "file_class"], df.at[i, "reason"] = "sidecar", f"LAS X extension file of {stem}.lif"
+    # --- (a) duplicates by CONTENT (backup copies anywhere under any root) ---
+    dup = dd.find_content_duplicates(df, set(PIXEL_CLASSES), dc, cache_csv, log=log)
+    by_path = {p: i for i, p in df.path.items()}
+    for r in dup.itertuples():
+        j = by_path[r.path]
+        df.at[j, "reason"] = (f"same content as {r.canonical} ({df.at[j, 'file_class']}, "
+                              f"{r.payload_bytes} B; canonical rule: {r.rule})")
+        df.at[j, "file_class"] = "duplicate"
+        df.at[j, "duplicate_relation"] = "same-content"
+        df.at[j, "canonical_copy"], df.at[j, "content_sha256"] = r.canonical, r.content_sha256
+        df.at[by_path[r.canonical], "content_sha256"] = r.content_sha256
+    # --- (a2) same PIXELS, different header (.vsi re-saved, .oif text edited) --
+    pdup = dd.find_pixel_duplicates(df, set(PIXEL_CLASSES) - {"header_only"}, dc, cache_csv, log=log)
+    for r in pdup.itertuples():
+        j = by_path[r.path]
+        df.at[j, "reason"] = (f"same PIXEL files as {r.canonical} ({df.at[j, 'file_class']}, "
+                              f"{r.payload_bytes} B of pixel files; canonical rule: {r.rule})")
+        df.at[j, "file_class"] = "duplicate"
+        df.at[j, "duplicate_relation"] = "same-pixels-different-header"
+        df.at[j, "canonical_copy"], df.at[j, "content_sha256"] = r.canonical, "pixels:" + r.pixel_sha256
+    # --- (b) same file position, different content ----------------------------
+    # Key = (session, path below the session folder): the same file seen in two
+    # roots or two backups. duplicates.same_rel_path:
+    #   'flag'   (default) both copies stay separate containers (different
+    #            pixels are never dropped); the non-canonical one is recorded
+    #            with duplicate_relation 'same-session-path-different-content'
+    #   'legacy' earlier rule, kept to reproduce old runs: keep only the copy with the most pixel bytes
+    mode = dc.get("same_rel_path", "flag")
+    cand = df[df.file_class.isin(PIXEL_CLASSES)].copy()
+    cand["key"] = (cand.session.fillna("") + "|" + cand.rel_in_session.fillna("")).str.lower()
+    for key, g in cand.groupby("key"):
+        if len(g) < 2:
+            continue
+        if mode == "legacy":
+            g = g.sort_values(["payload_bytes", "root_priority"], ascending=[False, True])
+            keep = g.index[0]
+            for j in g.index[1:]:
+                df.at[j, "reason"] = (f"duplicate of {df.at[keep, 'path']} ({df.at[j, 'file_class']}, "
+                                      f"{df.at[j, 'payload_bytes']} B vs {df.at[keep, 'payload_bytes']} B)")
+                df.at[j, "file_class"] = "duplicate"
+                df.at[j, "duplicate_relation"] = "same-rel-path(legacy)"
+                df.at[j, "canonical_copy"] = df.at[keep, "path"]
+            continue
+        order = dd.canonical_order(list(zip(g.path, g.root_priority)), dc)
+        # a copy whose pixel files are missing (header_only) never outranks a
+        # copy that has them
+        full = [x for x in order if df.at[by_path[x[0]], "file_class"] != "header_only"]
+        canon = (full or order)[0][0]
+        for p, rule in order:
+            if p == canon:
+                continue
+            j = by_path[p]
+            if df.at[j, "file_class"] == "header_only" and full:
+                df.at[j, "duplicate_relation"] = "same-session-path-incomplete-copy"
+                df.at[j, "canonical_copy"] = canon
+                df.at[j, "reason"] = ((df.at[j, "reason"] + "; ") if df.at[j, "reason"] else "") + (
+                    f"incomplete copy (pixel files absent) of {canon}")
+                continue
+            df.at[j, "duplicate_relation"] = "same-session-path-different-content"
+            df.at[j, "canonical_copy"] = canon
+            df.at[j, "reason"] = ((df.at[j, "reason"] + "; ") if df.at[j, "reason"] else "") + (
+                f"same session path as {canon} but DIFFERENT content "
+                f"({df.at[j, 'payload_bytes']} B vs {df.at[by_path[canon], 'payload_bytes']} B): both kept")
+    return df
+
+
+def duplicates_csv(files: pd.DataFrame) -> pd.DataFrame:
+    """Every non-canonical copy (file_class 'duplicate') plus every
+    same-session-path-different-content copy (kept, flagged)."""
+    keep = ["duplicate_relation", "path", "canonical_copy", "bytes", "payload_bytes", "content_sha256",
+            "session", "session_container", "rel_in_session", "reason", "converted_copy"]
+    d = files[(files.file_class == "duplicate") | (files.duplicate_relation.fillna("") != "")]
+    return d[[c for c in keep if c in d]].sort_values(["duplicate_relation", "path"])
+
+
+def missing_pixel_table(files: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """missing_pixel_data.csv: every header_only container (vendor header present,
+    pixel files absent), with the reason, any converted copy elsewhere and the
+    free-text note from config `missing_pixel_note` (e.g. whether the pixels
+    exist elsewhere)."""
+    cols = ["path", "session", "session_container", "bytes", "reason", "converted_copy", "duplicate_relation",
+            "canonical_copy", "owner_note"]
+    h = files[files.file_class == "header_only"].copy()
+    h["owner_note"] = cfg.get("missing_pixel_note", "")
+    for c in cols:
+        if c not in h:
+            h[c] = ""
+    return h[cols].sort_values("path")
+
+
+def duplicate_series_csv(series: pd.DataFrame) -> pd.DataFrame:
+    """Series-level duplicates (lif_series_duplicates): one row per series of a
+    non-canonical .lif whose pixels are already in the canonical container."""
+    if series.empty or "duplicate_of" not in series:
+        return pd.DataFrame(columns=["duplicate_relation", "path", "series", "name", "action", "canonical_copy",
+                                     "series_pixel_sha256", "session"])
+    d = series[series.duplicate_of.fillna("").str.len() > 0].copy()
+    d["duplicate_relation"] = [("same-series-key-DIFFERENT-pixels (kept)" if x.startswith("DIFFERENT") else
+                                "same-series-pixels-other-container")
+                               for x in d.duplicate_of]
+    d["canonical_copy"] = d.duplicate_of
+    cols = ["duplicate_relation", "path", "series", "name", "action", "canonical_copy",
+            "series_pixel_sha256", "session"]
+    return d[[c for c in cols if c in d]]
+
+
+def excluded_table(excluded: list, cfg: dict) -> pd.DataFrame:
+    """excluded_paths.csv: pruned folder, rule, reason (config exclude_reasons:
+    key = an exclude_paths entry or an exclude_dir_names name)."""
+    reasons = cfg.get("exclude_reasons") or {}
+    out_root = cfg.get("output_root", "")
+    rows = []
+    for e in excluded:
+        p, rule = e["path"], e["rule"]
+        why = ""
+        if rule.startswith("exclude_dir_names:"):
+            # folder names match case-insensitively (lmproc.dedupe.make_excluder), so does their reason key
+            name = rule.split(":", 1)[1]
+            why = reasons.get(name, "") or next(
+                (v for kk, v in reasons.items() if str(kk).casefold() == name.casefold()), "")
+        elif rule.startswith("exclude_files:"):
+            why = next((v for kk, v in reasons.items() if dd.norm_parts(kk) == dd.norm_parts(p)), "")
+        else:
+            tgt = rule.split(":", 1)[1] if ":" in rule else ""
+            for kk, v in reasons.items():
+                if os.sep in kk or "/" in kk:
+                    if dd.is_under(p, kk) and dd.norm_parts(kk) == dd.norm_parts(tgt):
+                        why = v
+            if not why and out_root and dd.is_under(p, out_root):
+                why = "output_root of this run (always excluded)"
+        n, b = 0, 0
+        if os.path.isfile(p):
+            n, b = 1, os.path.getsize(p)
+        for dp_, _, fn in os.walk(p):
+            for f in fn:
+                n += 1
+                try:
+                    b += os.path.getsize(os.path.join(dp_, f))
+                except OSError:
+                    pass
+        rows.append(dict(path=p, rule=rule, reason=str(why).strip(), n_files=n, bytes=b))
+    return pd.DataFrame(rows, columns=["path", "rule", "reason", "n_files", "bytes"])
+
+
+# ---------------------------------------------------------------------------
+# Leica LIF: channel descriptions and the LAS X element tree (liffile)
+# ---------------------------------------------------------------------------
+OWN_CHANNELS = "./Data/Image/ImageDescription/Channels/ChannelDescription"
+
+
+def own_channel_descriptions(xml_element) -> list:
+    """
+    The image's OWN ChannelDescription entries only:
+    Element/Data/Image/ImageDescription/Channels/ChannelDescription.
+    (A recursive .iter('ChannelDescription') also collects the descriptions
+    of child images nested below the element - e.g. the LAS X FLIM-analysis
+    children - which gave 106 entries for a 10-channel acquisition.)
+    """
+    return list(xml_element.findall(OWN_CHANNELS))
+
+
+def channel_props_of(xml_element) -> list:
+    chans = []
+    for cd in own_channel_descriptions(xml_element):
+        d = {"LUTName": cd.get("LUTName"), "Unit": cd.get("Unit")}
+        for p in cd.findall("ChannelProperty"):           # direct children only
+            d[(p.findtext("Key") or "").strip()] = (p.findtext("Value") or "").strip()
+        chans.append(d)
+    return chans
+
+
+def xml_image_parents(images, root_xml=None) -> dict:
+    """
+    {id(image): parent image or None} from the EXACT nesting of the LIF XML
+    element tree (each image's nearest ancestor <Element> that is itself an
+    image), case-sensitive. liffile 2026.2.16 `parent_image` resolves the
+    parent by a CASE-INSENSITIVE path lookup, so in a project holding both
+    'A_1' and 'a_1' the children of 'a_1' are attributed to 'A_1'. When the XML
+    tree is not available, falls back to the longest EXACT (case-sensitive)
+    path prefix 'parent/'.
+    """
+    by_xml = {id(getattr(im, "xml_element", None)): im for im in images
+              if getattr(im, "xml_element", None) is not None}
+    out = {}
+    if root_xml is not None:
+        up = {id(c): p for p in root_xml.iter() for c in p}
+        for im in images:
+            x = getattr(im, "xml_element", None)
+            par = None
+            node = up.get(id(x)) if x is not None else None
+            while node is not None:
+                if id(node) in by_xml and by_xml[id(node)] is not im:
+                    par = by_xml[id(node)]
+                    break
+                node = up.get(id(node))
+            out[id(im)] = par
+        return out
+    by_path = {}
+    for im in images:
+        by_path.setdefault(im.path, im)
+    for im in images:
+        parts = im.path.split("/")
+        par = None
+        for n in range(len(parts) - 1, 0, -1):
+            cand = by_path.get("/".join(parts[:n]))
+            if cand is not None:
+                par = cand
+                break
+        out[id(im)] = par
+    return out
+
+
+def lasx_derived_rule(im, names_in_file: set, dcfg: dict, parents: dict | None = None) -> tuple:
+    """(rule, parent acquisition path or note) for a LAS X derived image, or ('', '').
+    `parents` = xml_image_parents(...) (exact nesting); without it liffile's
+    own parent_image is used (case-insensitive - see xml_image_parents)."""
+    if dcfg.get("enabled", True) is False:
+        return "", ""
+
+    def parent_of(x):
+        return parents.get(id(x)) if parents is not None else x.parent_image
+    if parent_of(im) is not None and dcfg.get("child_of_image", True):
+        top = im
+        while parent_of(top) is not None:
+            top = parent_of(top)
+        return f"child of image '{parent_of(im).path}'", top.path
+    for pat in dcfg.get("name_patterns", [r"(?i)\s+separated(\s+\d+)?$"]):
+        m = re.search(pat, im.name)
+        if m:
+            stem = im.name[: m.start()]
+            prefix = im.path[: len(im.path) - len(im.name)]
+            par = prefix + stem
+            return (f"name~/{pat}/", par if par in names_in_file
+                    else f"(no image named '{par}' in this file)")
+    return "", ""
+
+
+def lif_structure(path: str, cfg: dict | None = None) -> dict:
+    """
+    {image path: [entry, ...]} for every image of a .lif (liffile), where the
+    path is the LAS X element path ('Series001/FLIM/Intensity'), identical to
+    the Bio-Formats series name. Each entry: shape, dims, chans (own
+    ChannelDescription + ChannelProperty dicts), derived_rule, parent.
+    A list because LAS X allows two images with the same path; the k-th
+    Bio-Formats series of a name takes the k-th entry.
+    """
+    import liffile
+    dcfg = (cfg or {}).get("lasx_derived") or {}
+    out = {}
+    with liffile.LifFile(path) as lf:
+        images = list(lf.images)
+        names = {im.path for im in images}
+        parents = xml_image_parents(images, getattr(lf, "xml_element", None))
+        for im in images:
+            rule, parent = lasx_derived_rule(im, names, dcfg, parents)
+            mb = getattr(im, "memory_block", None)
+            out.setdefault(im.path, []).append(dict(
+                shape=tuple(im.shape), dims=tuple(im.dims), chans=channel_props_of(im.xml_element),
+                name=im.name, derived_rule=rule, parent=parent, uuid=str(getattr(im, "uuid", "") or ""),
+                memblock=str(getattr(mb, "id", "") or ""), nbytes=int(getattr(mb, "size", 0) or 0)))
+    return out
+
+
+def lif_channel_props(path: str) -> dict:
+    """Backward-compatible view: {image path: [{shape, dims, chans}]}."""
+    return {k: [dict(shape=e["shape"], dims=e["dims"], chans=e["chans"]) for e in v]
+            for k, v in lif_structure(path).items()}
+
+
+def vsi_enrichment(info: dict, smd: dict) -> dict:
+    """Vendor values for OME fields Bio-Formats left empty (cellSens)."""
+    e = {}
+    cal = smd.get("Calibration")
+    units = smd.get("Calibration units", "")
+    if info["physical_size_x_um"] is None and cal:
+        m = re.findall(r"[-+0-9.eE]+", cal)
+        if len(m) >= 2 and "10^-6m" in units:
+            e["physical_size_x_um"], e["physical_size_y_um"] = float(m[0]), float(m[1])
+    # z step: cellSens stores it as 'Z increment' / 'Z step' in some versions
+    for k, v in smd.items():
+        if info["size_z"] > 1 and info["physical_size_z_um"] is None and \
+                re.search(r"^(Z (increment|step)|Z-Step|z spacing)", k, re.I):
+            try:
+                e["physical_size_z_um"] = abs(float(re.findall(r"[-+0-9.eE]+", v)[0]))
+                e["physical_size_z_key"] = k
+            except (IndexError, ValueError):
+                pass
+    wl, k = [], 1
+    while f"Channel Wavelength Value #{k}" in smd:
+        try:
+            wl.append(float(smd[f"Channel Wavelength Value #{k}"]))
+        except ValueError:
+            break
+        k += 1
+    if wl:
+        e["vendor_emission_nm"] = wl
+    if smd.get("Creation time (UTC)"):
+        e["acquisition_utc"] = smd["Creation time (UTC)"]
+    for k in ("Microscope Objective Description", "Microscope Magnification",
+              "Microscope Objective Name #01", "Product Name"):
+        if k in smd:
+            e[k] = smd[k]
+    return e
+
+
+def is_thumbnail(info: dict) -> bool:
+    return info["is_rgb"] and info["pixel_type"] == "uint8" and \
+        max(info["size_x"], info["size_y"]) <= 1024 and info["size_z"] == 1 and info["size_t"] == 1
+
+
+def probe_file(row, cfg) -> tuple[list, dict]:
+    """Series rows for one vendor file + file-level facts."""
+    series_rows, facts = [], {}
+    lifp = lif_structure(row.path, cfg) if row.ext == ".lif" else {}
+    lif_seen = defaultdict(int)
+    dcfg = cfg.get("lasx_derived") or {}
+    with Source(row.path) as src:
+        facts["reader"] = src.format_name()
+        facts["used_files"] = len(src.used_files())
+        infos = [src.series_info(s) for s in range(src.series_count)]
+        gmd = src.global_metadata() if row.ext in (".vsi", ".oif", ".oib") else {}
+        thumbs = [is_thumbnail(i) for i in infos]
+        only_thumbs = all(thumbs)
+        bf_names = {i["name"] or "" for i in infos}
+        for info in infos:
+            s = info["series"]
+            smd = src.series_metadata(s)
+            derived_rule, parent_acq = "", ""
+            lif_ids = {}
+            if row.ext == ".vsi":
+                # cellSens files whose pixels are embedded in the .vsi keep the
+                # vendor keys at file level: series keys win, file keys fill gaps
+                smd = {**gmd, **smd}
+                chans = ch.classify_vsi(info, smd)
+                enrich = vsi_enrichment(info, smd)
+                if projection_rule(os.path.splitext(row["name"])[0], cfg):
+                    for c in chans:                 # cellSens projections: names usually absent
+                        c["rule"] += ";cs_projection"
+            elif row.ext in (".oif", ".oib"):
+                chans = ch.classify_oif(info, gmd)
+                enrich = oif_enrichment(info, gmd)
+            elif row.ext == ".lif":
+                nmx = info["name"] or ""
+                cands = lifp.get(nmx, [])
+                k = lif_seen[nmx]
+                lif_seen[nmx] += 1
+                ent = cands[k] if k < len(cands) else None
+                props = ent["chans"] if ent else []
+                if ent:
+                    derived_rule, parent_acq = ent["derived_rule"], ent["parent"]
+                    lif_ids = dict(lif_uuid=ent.get("uuid", ""), lif_memblock=ent.get("memblock", ""),
+                                   lif_block_bytes=ent.get("nbytes", 0), lif_index=k)
+                elif dcfg.get("enabled", True) and "/" in nmx and nmx.split("/")[0] in bf_names:
+                    # liffile structure unavailable for this name: Bio-Formats path fallback
+                    derived_rule, parent_acq = "bf-name-child (no liffile entry)", nmx.split("/")[0]
+                if len(props) != info["size_c"]:
+                    chans = ch.classify_generic(info)
+                    for c in chans:
+                        c["rule"] += f";lif-xml-mismatch({len(props)} descriptions vs {info['size_c']} channels)"
+                else:
+                    chans = ch.classify_lif(props)
+                enrich = {}
+            else:
+                chans = ch.classify_generic(info)
+                enrich = {}
+            if thumbs[s] and not only_thumbs:
+                action, sclass = "skip:thumbnail", "thumbnail"
+            elif only_thumbs and row.ext == ".vsi":
+                action, sclass = "skip:header_only", "header_only"
+            elif derived_rule:
+                sclass = "lasx_derived"
+                action = "convert" if dcfg.get("convert", False) else "skip:lasx_derived"
+            else:
+                action, sclass = "convert", ""
+            series_rows.append(dict(**info, channels=json.dumps(chans), enrich=json.dumps(enrich),
+                                    action=action, series_class=sclass, derived_rule=derived_rule,
+                                    parent_acquisition=parent_acq, **lif_ids))
+        facts["only_thumbnails"] = only_thumbs and bool(infos)
+        facts["n_series"] = len(infos)
+    return series_rows, facts
+
+
+def oif_enrichment(info: dict, gmd: dict) -> dict:
+    """Vendor values of an Olympus FluoView image (module doc). The capture
+    time is LOCAL (no zone) -> 'acquisition_local', never treated as UTC."""
+    e = {}
+    t = str(gmd.get("[Acquisition Parameters Common] ImageCaputreDate", "") or "").strip().strip("'\"")
+    if t:
+        e["acquisition_local"] = t
+        e["acquisition_local_key"] = "[Acquisition Parameters Common] ImageCaputreDate"
+    for kk in ("ObjectiveLens Name", "Magnification", "ObjectiveLens NAValue"):
+        if gmd.get(kk) not in (None, ""):
+            e[kk] = str(gmd[kk])
+    lasers, n = [], 1
+    while f"[Acquisition Parameters Common] LaserWavelength{n:02d}" in gmd:
+        lasers.append(str(gmd[f"[Acquisition Parameters Common] LaserWavelength{n:02d}"]))
+        n += 1
+    if lasers:
+        e["laser_wavelengths_nm"] = lasers
+    return e
+
+
+# ---------------------------------------------------------------------------
+# Series-level duplicates inside DIFFERENT .lif containers
+# ---------------------------------------------------------------------------
+def lif_block_sha256(path: str, image_path: str, k: int, chunk: int = 64 << 20) -> str:
+    """SHA-256 of the raw pixel memory block of the k-th image named
+    `image_path` in a .lif (liffile). Streams blocks stored in the .lif; uses
+    liffile's reader for blocks stored as frames (e.g. .lifext / .lof)."""
+    import hashlib
+    import liffile
+    with liffile.LifFile(path) as lf:
+        ims = [im for im in lf.images if im.path == image_path]
+        mb = ims[k].memory_block
+        h = hashlib.sha256()
+        if len(getattr(mb, "frames", []) or []) == 0:
+            fh = mb.parent.filehandle
+            fh.seek(mb.offset)
+            left = mb.size
+            while left > 0:
+                b = fh.read(min(chunk, left))
+                if not b:
+                    raise OSError(f"short read in {path} block {mb.id}")
+                h.update(b)
+                left -= len(b)
+        else:
+            h.update(mb.read())
+        return h.hexdigest()
+
+
+def lif_series_duplicates(series: pd.DataFrame, files: pd.DataFrame, cfg: dict, log=print) -> pd.DataFrame:
+    """
+    LAS X project files grow: a later copy of a .lif can hold every image of
+    an earlier copy plus new ones (different bytes, so no container-level
+    duplicate). Images that exist in more than one .lif container are matched
+    on (LAS X image UUID, image path, X, Y, Z, C, T, pixel type, acquisition
+    time) and PROVEN identical by the SHA-256 of their raw pixel memory block.
+    In the non-canonical container (container canonical rule of
+    lmproc.dedupe.canonical_order) such a series gets
+        action 'skip:duplicate-series' (if it would have been converted),
+        duplicate_of '<canonical .lif>::<image path>', series_pixel_sha256.
+    Equal keys with DIFFERENT pixel hashes are kept and flagged
+    (duplicate_of 'DIFFERENT-PIXELS:...'), never dropped.
+    """
+    s = series.copy()
+    for c in ("duplicate_of", "series_pixel_sha256"):
+        s[c] = ""
+    if s.empty or "lif_uuid" not in s:
+        return s
+    dc = cfg.get("duplicates") or {}
+    if dc.get("lif_series", True) is False:
+        return s
+    lif = s[(s.ext == ".lif") & s.file_class.isin(PIXEL_CLASSES)].copy()
+    if lif.empty:
+        return s
+    lif["skey"] = [f"{u}|{n}|{x}x{y}x{z}x{c_}x{t}|{p}|{a}" for u, n, x, y, z, c_, t, p, a in zip(
+        lif.lif_uuid.fillna(""), lif["name"].fillna(""), lif.size_x, lif.size_y, lif.size_z, lif.size_c,
+        lif.size_t, lif.pixel_type, lif.acquisition_date.fillna(""))]
+    prio = dict(zip(files.path, files.root_priority))
+    n_hashed = 0
+    for key, g in lif.groupby("skey"):
+        if g.path.nunique() < 2:
+            continue
+        hashes = {}
+        for i, r in g.iterrows():
+            try:
+                hashes[i] = lif_block_sha256(r.path, r["name"], int(r.get("lif_index", 0) or 0))
+                n_hashed += 1
+            except Exception as e:                     # cannot prove identity -> keep
+                log(f"  lif series dedupe: cannot hash {r.path}::{r['name']}: {e!r}"[:300])
+        for i, hsh in hashes.items():
+            s.at[i, "series_pixel_sha256"] = hsh
+        order = dd.canonical_order(sorted({(p, prio.get(p, 0)) for p in g.path}), dc)
+        canon_path = order[0][0]
+        canon = [i for i in g.index if g.at[i, "path"] == canon_path]
+        if not canon or canon[0] not in hashes:
+            continue
+        ch_ = hashes[canon[0]]
+        for i in g.index:
+            if i in canon or i not in hashes:
+                continue
+            if hashes[i] == ch_:
+                s.at[i, "duplicate_of"] = f"{canon_path}::{g.at[i, 'name']}"
+                if s.at[i, "action"] == "convert":
+                    s.at[i, "action"] = "skip:duplicate-series"
+            else:
+                s.at[i, "duplicate_of"] = f"DIFFERENT-PIXELS: same key as {canon_path}::{g.at[i, 'name']} (kept)"
+    log(f"  lif series dedupe: {n_hashed} series pixel blocks hashed; "
+        f"{int((s.duplicate_of.str.len() > 0).sum())} series in a second container")
+    return s
+
+
+def decoded_series_sha256(path: str, series: int) -> str:
+    """SHA-256 over every DECODED plane (Bio-Formats, native order, exact
+    dtype) of one series - format-independent pixel identity."""
+    import hashlib
+    h = hashlib.sha256()
+    with Source(path) as src:
+        info = src.series_info(series)
+        for i in range(info["image_count"]):
+            h.update(src.read_plane(series, i).tobytes())
+    return h.hexdigest()
+
+
+def decoded_series_duplicates(series: pd.DataFrame, files: pd.DataFrame, cfg: dict, log=print) -> pd.DataFrame:
+    """
+    Non-LIF containers (cellSens .vsi, FluoView .oif, ...) that are neither
+    byte-identical nor .ets-identical can still hold the SAME pixels: on real
+    data a cellSens copy had identical decoded planes but different .ets
+    bytes (container bookkeeping rewritten). Series of DIFFERENT containers
+    with the same (acquisition time, image name, X, Y, Z, C, T, pixel type)
+    are compared by decoded_series_sha256; identical -> the series of the
+    non-canonical container (lmproc.dedupe.canonical_order) gets action
+    'skip:duplicate-series' and duplicate_of '<canonical>::s<series>';
+    different -> kept, duplicate_of 'DIFFERENT-PIXELS: ...'. Series without
+    an acquisition time are never matched (no candidate key).
+    """
+    s = series.copy()
+    for c in ("duplicate_of", "series_pixel_sha256"):
+        if c not in s:
+            s[c] = ""
+    dc = cfg.get("duplicates") or {}
+    if s.empty or dc.get("decoded_series", True) is False:
+        return s
+    cand = s[(s.ext != ".lif") & (s.action == "convert") & s.acquisition_date.notna()
+             & (s.acquisition_date.astype(str).str.len() > 0)].copy()
+    # file_class is part of the key: a deconvolution and its raw parent share
+    # acquisition time and dimensions but are different data by definition
+    cand["skey"] = [f"{f}|{a}|{n}|{x}x{y}x{z}x{c_}x{t}|{p}" for f, a, n, x, y, z, c_, t, p in zip(
+        cand.file_class, cand.acquisition_date.astype(str), cand["name"].fillna(""), cand.size_x, cand.size_y,
+        cand.size_z, cand.size_c, cand.size_t, cand.pixel_type)]
+    prio = dict(zip(files.path, files.root_priority))
+    groups = [g for _, g in cand.groupby("skey") if g.path.nunique() > 1]
+    todo = [(i, r.path, int(r.series)) for g in groups for i, r in g.iterrows()]
+    log(f"  decoded series dedupe: {len(groups)} candidate groups, {len(todo)} series to decode "
+        f"({int(dc.get('decode_threads', 8))} threads)")
+    all_h = {}
+    from concurrent.futures import ThreadPoolExecutor
+
+    def job(t_):
+        i, p, k_ = t_
+        try:
+            return i, decoded_series_sha256(p, k_), ""
+        except Exception as e:                     # cannot prove identity -> keep
+            return i, None, repr(e)[:200]
+    with ThreadPoolExecutor(int(dc.get("decode_threads", 8))) as ex:
+        for i, hsh, err in ex.map(job, todo):
+            if hsh is None:
+                log(f"  decoded series dedupe: cannot read {s.at[i, 'path']} s{s.at[i, 'series']}: {err}")
+            else:
+                all_h[i] = hsh
+    n_h = len(all_h)
+    for g in groups:
+        hashes = {i: all_h[i] for i in g.index if i in all_h}
+        for i, hsh in hashes.items():
+            s.at[i, "series_pixel_sha256"] = "decoded:" + hsh
+        order = dd.canonical_order(sorted({(p, prio.get(p, 0)) for p in g.path}), dc)
+        canon_path = order[0][0]
+        ci = [i for i in g.index if g.at[i, "path"] == canon_path and i in hashes]
+        if not ci:
+            continue
+        for i in g.index:
+            if i == ci[0] or i not in hashes or g.at[i, "path"] == canon_path:
+                continue
+            if hashes[i] == hashes[ci[0]]:
+                s.at[i, "duplicate_of"] = f"{canon_path}::s{int(g.at[ci[0], 'series'])}"
+                s.at[i, "action"] = "skip:duplicate-series"
+            else:
+                s.at[i, "duplicate_of"] = (f"DIFFERENT-PIXELS: same key as {canon_path}::s"
+                                           f"{int(g.at[ci[0], 'series'])} (kept)")
+    log(f"  decoded series dedupe: {n_h} series decoded and hashed; "
+        f"{int((s.action == 'skip:duplicate-series').sum())} series now skip:duplicate-series in total")
+    return s
+
+
+def mark_duplicate_containers(files: pd.DataFrame, series: pd.DataFrame) -> pd.DataFrame:
+    """A container none of whose series is converted any more because every
+    convertible series is a duplicate-series becomes file_class 'duplicate'
+    (relation 'same-decoded-pixels' / 'lif-images-all-in-other-container')."""
+    f = files.copy()
+    if series.empty or "duplicate_of" not in series:
+        return f
+    by_path = {p: i for i, p in f.path.items()}
+    for p, g in series.groupby("path"):
+        dup = g[g.action == "skip:duplicate-series"]
+        if dup.empty or (g.action == "convert").any() or (g.action == "hold:NODATE").any():
+            continue
+        canon = sorted({x.split("::")[0] for x in dup.duplicate_of})
+        j = by_path[p]
+        rel = "same-decoded-pixels" if not p.lower().endswith(".lif") else "lif-images-all-in-other-container"
+        f.at[j, "reason"] = (f"every convertible series has identical pixels in {';'.join(canon)} "
+                             f"({len(dup)} series; was {f.at[j, 'file_class']})")
+        f.at[j, "file_class"] = "duplicate"
+        f.at[j, "duplicate_relation"] = rel
+        f.at[j, "canonical_copy"] = ";".join(canon)
+    return f
+
+
+# ---------------------------------------------------------------------------
+def build_catalog(cfg: dict, log=print) -> dict:
+    start_jvm(cfg.get("jvm_heap", "1g"))
+    wd = cfg["work_dir"]
+    os.makedirs(wd, exist_ok=True)
+    denied, excluded = [], []
+    walked = walk_sources(cfg["sources"], [cfg["output_root"]] + list(cfg.get("exclude_paths") or []),
+                          exclude_dir_names=cfg.get("exclude_dir_names") or [],
+                          exclude_match=cfg.get("exclude_match", "components"),
+                          denied=denied, excluded=excluded,
+                          session_containers=cfg.get("session_containers") or [],
+                          exclude_files=cfg.get("exclude_files") or [])
+    pd.DataFrame(denied, columns=["path", "error", "winerror", "errno"]).to_csv(
+        os.path.join(wd, "access_denied.csv"), index=False)
+    excluded_table(excluded, cfg).to_csv(os.path.join(wd, "excluded_paths.csv"), index=False)
+    if denied:
+        log(f"WARNING: {len(denied)} folder(s) could not be read (listed in access_denied.csv):")
+        for d in denied:
+            log(f"   denied: {d['path']}  [{d['error']}]")
+    files = classify_files(walked, cfg, cache_csv=os.path.join(wd, "content_hashes.csv"), log=log)
+    todo = files[files.file_class.isin(PIXEL_CLASSES)]
+    srows = []
+    n_unreadable = 0           # vendor files Bio-Formats could not open (not the documented stubs and headers)
+    for n, (i, r) in enumerate(todo.iterrows(), 1):
+        try:
+            rows, facts = probe_file(r, cfg)
+            for k_, v in facts.items():
+                files.at[i, k_] = v
+            if not rows:
+                # e.g. 1 KB LAS X project stubs with no image element
+                files.at[i, "file_class"] = "unreadable"
+                files.at[i, "reason"] = f"no image series in the container ({r.bytes} B; {facts.get('reader', '')})"
+                continue
+            if facts.get("only_thumbnails"):
+                files.at[i, "file_class"] = "header_only"
+                files.at[i, "reason"] = (files.at[i, "reason"] or "") + "; only cellSens thumbnail readable"
+                continue
+            if r.file_class == "header_only":
+                # No .ets folder, but the .vsi itself holds a full image (cellSens
+                # stores small acquisitions and its own projections inside the
+                # .vsi). Classify by name rules now that pixels are proven.
+                cls = container_class(os.path.splitext(r["name"])[0], r.ext, cfg)
+                files.at[i, "file_class"] = cls
+                files.at[i, "reason"] = "pixel data embedded in the .vsi (no .ets folder)"
+                r = r.copy()
+                r["file_class"] = cls
+            for x in rows:
+                x.update(file_index=i, path=r.path, rel=r.rel, root=r.root, session=r.session,
+                         session_container=r.get("session_container", ""),
+                         rel_in_session=r.get("rel_in_session", ""),
+                         file_class=r.file_class, stem=os.path.splitext(r["name"])[0], ext=r.ext,
+                         payload_bytes=r.payload_bytes)
+                x["series_class"] = x["series_class"] or r.file_class
+                srows.append(x)
+        except Exception as e:  # recorded, never fatal
+            if r.ext == ".vsi" and r.payload_bytes == r.bytes:
+                files.at[i, "file_class"] = "header_only"
+                files.at[i, "reason"] = f"no .ets pixel folder; Bio-Formats: {repr(e)[:200]}"
+            elif "No images found" in repr(e):
+                files.at[i, "file_class"] = "unreadable"
+                files.at[i, "reason"] = (f"no image series in the container ({r.bytes} B; Bio-Formats: "
+                                         f"{repr(e)[:120]}) - empty LAS X project stub")
+            else:
+                files.at[i, "file_class"], files.at[i, "reason"] = "unreadable", repr(e)[:300]
+                n_unreadable += 1
+        if n % 25 == 0:
+            log(f"  probed {n}/{len(todo)}")
+    series = pd.DataFrame(srows)
+    series = lif_series_duplicates(series, files, cfg, log=log)
+    series = decoded_series_duplicates(series, files, cfg, log=log)
+    files = mark_duplicate_containers(files, series)
+    series = assign_dates_and_names(series, cfg, all_sessions=sorted(set(files.session.fillna("")) - {""}))
+    # header-only / unreadable files: is there a same-name copy that WAS converted?
+    conv_by_name = {}
+    if not series.empty:
+        for r in series[series.action == "convert"].itertuples():
+            conv_by_name.setdefault(os.path.basename(r.path).lower(), r.path)
+    files["converted_copy"] = files.apply(
+        lambda r: conv_by_name.get(r["name"].lower(), "") if r.file_class in
+        ("header_only", "unreadable", "duplicate") else "", axis=1) if len(files) else []
+    files.to_csv(os.path.join(wd, "catalog_files.csv"), index=False)
+    series.to_csv(os.path.join(wd, "catalog_series.csv"), index=False)
+    from .report import derived_table, folder_date_issues
+    derived_table(files, series).to_csv(os.path.join(wd, "derived_not_reprocessed.csv"), index=False)
+    missing_pixel_table(files, cfg).to_csv(os.path.join(wd, "missing_pixel_data.csv"), index=False)
+    dfile = duplicates_csv(files)
+    dser = duplicate_series_csv(series)
+    pd.concat([dfile.assign(level="container"), dser.assign(level="series")], ignore_index=True).to_csv(
+        os.path.join(wd, "duplicates.csv"), index=False)
+    folder_date_issues(series).to_csv(os.path.join(wd, "folder_date_issues.csv"), index=False)
+    # n_unreadable and the denied folders are failures of the step (lmproc.cli counts them in the exit code).
+    # Not counted, because they are documented outcomes of a readable file: a container with no image series
+    # (empty LAS X project stub) and a .vsi header without its .ets pixel folder (header_only).
+    return dict(files=files, series=series, denied=denied, excluded=excluded, n_unreadable=n_unreadable)
+
+
+def construct_label(r, cfg) -> tuple:
+    """
+    (label, source) for an image from config['constructs'] DATED WINDOWS
+    (lmproc.constructs). Kept for backward compatibility; the full record
+    (window, fp_channel) is lmproc.constructs.construct_label.
+    """
+    d = cons.construct_label(r.rel, r.acq_local_date, cfg.get("constructs") or {},
+                             image_name=getattr(r, "name", None) if getattr(r, "ext", "") == ".lif" else None)
+    return d["construct"], d["construct_source"]
+
+
+NODATE = "NODATE"
+
+
+def _date_key(d) -> str:
+    """Grouping/lookup key for a local date: ISO string, or 'NODATE'.
+    (pandas groupby(dropna=False) yields NaN for None while str(None) is
+    'None' - the cause of the KeyError crash on undated LAS X series.)"""
+    if d is None or (isinstance(d, float) and d != d):
+        return NODATE
+    return str(d)
+
+
+def _name_clashes(s: pd.DataFrame) -> list:
+    """Indices of action=='convert' rows whose (out_folder, out_base) equals that of another such row when
+    compared case-insensitively (casefold): NTFS and most SMB shares treat 'Cell1' and 'cell1' as one file."""
+    conv = s[s.action == "convert"]
+    if conv.empty:
+        return []
+    key = conv.out_folder.astype(str).str.casefold() + "/" + conv.out_base.astype(str).str.casefold()
+    return sorted(conv.index[key.duplicated(keep=False)])
+
+
+def unique_out_bases(s: pd.DataFrame) -> pd.DataFrame:
+    """Last round of the output-name assignment (after the parent-folder and copy-tag rounds of
+    assign_dates_and_names): rows that still share an output name, compared case-insensitively, get
+    '__s<series>' appended, and rows that clash after that get '__<first 8 hex digits of SHA-1 of the source
+    path>'. Only clashing rows change, so every name that was already unique is kept. Raises ValueError,
+    before any conversion, when names are still not unique: two series would otherwise share one OME-TIFF."""
+    s = s.copy()
+    suffixes = (lambda r: f"__s{int(r['series']):02d}",
+                lambda r: "__" + hashlib.sha1(str(r["path"]).encode("utf8")).hexdigest()[:8])
+    for suffix in suffixes:
+        for i in _name_clashes(s):
+            s.at[i, "out_base"] = str(s.at[i, "out_base"]) + suffix(s.loc[i])
+    left = _name_clashes(s)
+    if left:
+        raise ValueError("output names are not unique (case-insensitive) after every renaming round; two series "
+                         "would write one OME-TIFF:\n" + "\n".join(
+                             f"{s.at[i, 'out_folder']}/{s.at[i, 'out_base']}  <- {s.at[i, 'path']} series "
+                             f"{s.at[i, 'series']}" for i in left))
+    return s
+
+
+def assign_dates_and_names(series: pd.DataFrame, cfg: dict, all_sessions=()) -> pd.DataFrame:
+    tz, sfx = cfg["timezone"], cfg["deconvolved_suffixes"]
+    ucfg = cfg.get("undated") or {}
+    if series.empty:
+        return series
+    s = series.copy()
+    for col, default in (("series_class", ""), ("derived_rule", ""), ("parent_acquisition", "")):
+        if col not in s:
+            s[col] = default
+    s["series_class"] = [c or f for c, f in zip(s.series_class.fillna(""), s.file_class)]
+    # config include_classes: file classes that are converted at all
+    inc = cfg.get("include_classes")
+    if inc:
+        m = (s.action == "convert") & ~s.file_class.isin(inc)
+        s.loc[m, "action"] = "skip:class-not-in-include_classes"
+    # 1. acquisition timestamp (UTC) -> local date
+    def acq(row):
+        e = json.loads(row.enrich)
+        return e.get("acquisition_utc") or row.acquisition_date
+    s["acq_utc"] = s.apply(acq, axis=1)
+    s["acq_local_date"] = s.acq_utc.map(lambda t: nm.local_date(nm.parse_utc(t), tz))
+    s["acq_local_date"] = s["acq_local_date"].astype(object)
+    s["date_source"] = [("metadata" if d is not None else "") for d in s.acq_local_date]
+    # 1a. vendor LOCAL timestamps (Olympus FluoView ImageCaputreDate): used as
+    #     the local date directly, never shifted from UTC (module doc)
+    for i, r in s.iterrows():
+        e = json.loads(r.enrich) if isinstance(r.enrich, str) else {}
+        has_ome = isinstance(r.acquisition_date, str) and r.acquisition_date.strip() not in ("", "None", "nan")
+        if e.get("acquisition_local") and not e.get("acquisition_utc") and not has_ome:
+            d = nm.parse_local_date(e["acquisition_local"])
+            if d is not None:
+                s.at[i, "acq_local_date"] = d
+                s.at[i, "acq_utc"] = ""
+                s.at[i, "date_source"] = "metadata(FluoView ImageCaputreDate, local)"
+    # 1b. undated series: inherit only where defensible (module doc)
+    for i in s.index[s.acq_local_date.isna()]:
+        r = s.loc[i]
+        same = s[(s.path == r.path) & s.acq_local_date.notna()]
+        par = same[same["name"] == r.parent_acquisition] if r.parent_acquisition else same.iloc[0:0]
+        if len(par) and par.acq_local_date.nunique() == 1:
+            s.at[i, "acq_local_date"] = par.acq_local_date.iloc[0]
+            s.at[i, "date_source"] = f"lif-parent-acquisition ({r.parent_acquisition})"
+        elif ucfg.get("inherit_container_date", True) and len(same) and same.acq_local_date.nunique() == 1:
+            s.at[i, "acq_local_date"] = same.acq_local_date.iloc[0]
+            s.at[i, "date_source"] = "container-file-single-date"
+        else:
+            s.at[i, "date_source"] = NODATE + (" (container has several dates)" if len(same) else
+                                                " (no dated series in container)")
+    # 2. deconvolved -> raw parent's date
+    # Parent = raw image with the same stem, preferring the same session
+    # folder, else a unique match anywhere in the catalogue.
+    def parent_lookup(by_stem, stem, session):
+        cands = by_stem.get(stem.lower(), [])
+        same = [c for c in cands if c.session == session]
+        return same[0] if same else (cands[0] if len({c.path for c in cands}) == 1 else None)
+    raw = s[(s.file_class == "raw") & (s.action == "convert")]
+    by_stem = defaultdict(list)
+    for r in raw.itertuples():
+        by_stem[r.stem.lower()].append(r)
+    s["raw_parent"] = ""
+    s["parent_is_decon"] = False
+    for i, r in s[s.file_class == "deconvolved"].iterrows():
+        pick = parent_lookup(by_stem, raw_parent_stem(r.stem, sfx), r.session)
+        if pick is not None and pick.acq_local_date is not None:
+            s.at[i, "acq_local_date"] = pick.acq_local_date
+            s.at[i, "date_source"] = "raw-parent"
+            s.at[i, "raw_parent"] = pick.path
+        elif r.acq_local_date is not None:
+            s.at[i, "date_source"] = "metadata(deconvolution-time;no-parent)"
+    # 2b. cellSens projections -> the projected image's date (raw, or the
+    #     deconvolution whose own date came from its raw parent in step 2)
+    dec = s[(s.file_class == "deconvolved") & (s.action == "convert")]
+    by_stem_dec = defaultdict(list)
+    for r in dec.itertuples():
+        by_stem_dec[r.stem.lower()].append(r)
+    for i, r in s[s.file_class == "cs_projection"].iterrows():
+        target, is_dec = projection_rule(r.stem, cfg) or (r.stem, False)
+        s.at[i, "parent_is_decon"] = bool(is_dec)
+        pick = parent_lookup(by_stem_dec if is_dec else by_stem, target, r.session)
+        if pick is None and is_dec:           # deconvolution not catalogued: its raw parent
+            pick = parent_lookup(by_stem, raw_parent_stem(target, sfx), r.session)
+        if pick is not None and pick.acq_local_date is not None:
+            s.at[i, "acq_local_date"] = pick.acq_local_date
+            s.at[i, "date_source"] = "projected-image-parent" + ("(deconvolution)" if is_dec else "")
+            s.at[i, "raw_parent"] = pick.path
+        elif r.acq_local_date is not None:
+            s.at[i, "date_source"] = "metadata(projection-time;no-parent)"
+    # 2c. still undated and would be converted -> hold (never invent a date)
+    s["date_status"] = [("ok" if d is not None else NODATE) for d in s.acq_local_date]
+    if ucfg.get("action", "hold") == "hold":
+        m = (s.date_status == NODATE) & (s.action == "convert")
+        s.loc[m, "action"] = "hold:" + NODATE
+    s["date_key"] = s.acq_local_date.map(_date_key)
+    # 3. name cross-check
+    s["dates_in_name"] = s.rel.map(lambda t: ";".join(str(d) for d in nm.dates_in_text(t)))
+    s["name_date_agrees"] = s.apply(
+        lambda r: (str(r.acq_local_date) in r.dates_in_name.split(";"))
+        if (r.dates_in_name and r.acq_local_date is not None) else None, axis=1)
+    # 4. sessions: (session folder, date) -> organism, description
+    sess_path = os.path.join(cfg["config_dir"], "sessions.csv")
+    old = pd.read_csv(sess_path, dtype=str).fillna("") if os.path.exists(sess_path) else pd.DataFrame()
+    # Which session folder's words describe an image?
+    #   a) its own folder, if that folder's name carries the acquisition date;
+    #   b) if its own folder is dated but with a DIFFERENT date (misfiled or
+    #      typo), the one session folder whose name carries the acquisition
+    #      date (e.g. images of 2030-02-23 inside '2030_02_17_assay_a' are
+    #      described by '2030_02_23_assay_b');
+    #   c) undated folders (e.g. 'stained_maps', 'mp') describe their own images.
+    sess_dates = {x: nm.dates_in_text(x) for x in set(all_sessions) | set(s.session)}
+    def name_session(r):
+        own = sess_dates.get(r.session, [])
+        if not own or r.acq_local_date is None or r.acq_local_date in own:
+            return r.session, "own-folder"
+        hits = sorted({x for x, ds in sess_dates.items() if r.acq_local_date in ds})
+        if len(hits) == 1:
+            return hits[0], f"folder-named-for-date (own folder '{r.session}' dated {';'.join(map(str, own))})"
+        return r.session, f"own-folder (dated {';'.join(map(str, own))} != acquisition; {len(hits)} candidate folders)"
+    named = s.action.isin(["convert", "hold:" + NODATE]).tolist()
+    ns = [name_session(r) if k else ("", "") for k, (_, r) in zip(named, s.iterrows())]
+    s["name_session"], s["name_session_rule"] = [a for a, _ in ns], [b for _, b in ns]
+    prop = []
+    conv = s[s.action == "convert"]
+    vocab = nm.vocabulary(cfg)            # config section `naming` (lmproc.naming)
+    for (sess, d), g in conv.groupby(["name_session", "date_key"]):
+        org, ev = nm.propose_organism(" ".join(g.rel), vocab)
+        desc = nm.propose_description(sess or "root", org, vocab)
+        if len(desc) < 4:            # e.g. 'mp' -> add the shared words of the file names
+            agree = g[g.name_date_agrees == True]           # noqa: E712
+            use = agree if len(agree) else g
+            stems = [nm.propose_description(x, org, vocab).split("_") for x in use.stem.unique()]
+            common = []
+            for toks in zip(*stems):
+                if len(set(toks)) == 1:
+                    common.append(toks[0])
+                else:
+                    break
+            desc = "_".join([desc] + common) if common else desc
+        prop.append(dict(session=sess, date=d, organism_proposed=org, organism_evidence=ev,
+                         description_proposed=desc, n_series=len(g)))
+    cols = ["session", "date", "organism_proposed", "organism_evidence", "description_proposed", "n_series"]
+    prop = pd.DataFrame(prop, columns=cols)
+    conf_cols = ["organism_confirmed", "description_confirmed"]
+    if not old.empty:
+        extra = [c for c in old.columns if c not in cols + conf_cols + ["status", "in_current_catalogue"]]
+        keep = old[["session", "date"] + [c for c in conf_cols if c in old] + extra]
+        prop = prop.merge(keep, on=["session", "date"], how="left")
+        # rows confirmed earlier but absent now (e.g. folder unreadable this
+        # run) are KEPT, never dropped: confirmations survive re-runs
+        gone = old.merge(prop[["session", "date"]], on=["session", "date"], how="left", indicator=True)
+        gone = gone[gone._merge == "left_only"].drop(columns="_merge")
+        prop["in_current_catalogue"] = True
+        if len(gone):
+            prop = pd.concat([prop, gone.assign(in_current_catalogue=False, n_series=0)], ignore_index=True)
+    else:
+        prop["in_current_catalogue"] = True
+    for c in conf_cols:
+        if c not in prop:
+            prop[c] = ""
+    prop = prop.fillna("")
+    # explicit status: anything not confirmed by a person is a TODO in every report
+    prop["status"] = ["CONFIRMED" if str(o).strip() else "TODO: organism not confirmed by owner"
+                      for o in prop.organism_confirmed]
+    order = cols + conf_cols + ["status", "in_current_catalogue"]
+    prop = prop[order + [c for c in prop.columns if c not in order]]
+    prop.to_csv(sess_path, index=False)
+    lut = {(r.session, str(r.date)): r for r in prop.itertuples()}
+    out_root = cfg["output_root"]
+
+    def folder(r):
+        if r.action != "convert":
+            return "", ""
+        p = lut.get((r.name_session, r.date_key))
+        if p is None:                        # cannot happen for converted rows; never crash
+            return nm.folder_name(r.acq_local_date, "Xx", nm.safe(r.name_session or "root")), \
+                "TODO: no sessions.csv row"
+        org = p.organism_confirmed or p.organism_proposed
+        desc = p.description_confirmed or p.description_proposed
+        return nm.folder_name(r.acq_local_date, org, desc), p.status
+    fs = s.apply(folder, axis=1)
+    s["out_folder"], s["naming_status"] = [a for a, _ in fs], [b for _, b in fs]
+    # sample annotation (construct) from dated config windows; text only, pixels untouched
+    ccfg = cfg.get("constructs") or {}
+    # .lif: the series (image) name is the most specific level (one file = many samples)
+    cl = [cons.construct_label(r.rel, r.acq_local_date, ccfg,
+                               image_name=(r.name if r.ext == ".lif" and isinstance(r.name, str) else None))
+          if r.action == "convert" else
+          dict(construct="", construct_source="", construct_window="", construct_fp_channel="")
+          for r in s.itertuples()]
+    # window `no_match_label` (catalog-level extension of lmproc.constructs):
+    # a dated series inside a window whose rules match nothing gets that label
+    # (e.g. images of a window that carry no construct token = stain-only)
+    wl = {w.get("name", ""): w for w in (ccfg.get("windows") or [])}
+    for x, r in zip(cl, s.itertuples()):
+        w = wl.get(x.get("construct_window", ""))
+        if r.action == "convert" and w and not x["construct"] and w.get("no_match_label"):
+            x.update(construct=w["no_match_label"], construct_source="window-no-match",
+                     construct_fp_channel=w.get("no_match_fp_channel", ""))
+    for k_ in ("construct", "construct_source", "construct_window", "construct_fp_channel"):
+        s[k_] = [x[k_] for x in cl]
+    # 5. output base names, unique inside each output folder (case-insensitive; unique_out_bases)
+    def base(r):
+        b = nm.safe(r.stem, 100)
+        if r.file_class == "deconvolved":
+            b += "__DECON"
+        if r.file_class == "cs_projection":
+            # projection flag; a projection of a deconvolution also carries __DECON
+            b += ("__DECON" if r.parent_is_decon else "") + "__CSMIP"
+        nconv = ((s.path == r.path) & (s.action == "convert")).sum()
+        if nconv > 1:
+            b += f"__s{int(r.series):02d}_{nm.safe(r['name'] or '', 40)}"
+        return b
+    s["out_base"] = s.apply(base, axis=1)
+    dup = s[s.action == "convert"].groupby(["out_folder", "out_base"]).path.nunique()
+    clash = set(dup[dup > 1].index)
+    for i, r in s.iterrows():
+        if (r.out_folder, r.out_base) in clash:
+            parent = os.path.basename(os.path.dirname(r.rel))
+            parent = re.sub(r"^Folder_?", "", parent)
+            parent = re.sub(r"_?20\d{6}$", "", parent) or "dir"
+            s.at[i, "out_base"] = nm.safe(parent, 40) + "__" + r.out_base
+    dup = s[s.action == "convert"].groupby(["out_folder", "out_base"]).path.nunique()
+    clash = set(dup[dup > 1].index)
+    for i, r in s.iterrows():
+        if (r.out_folder, r.out_base) in clash:      # same name, different content: copy tag
+            tag = r.session_container if isinstance(r.get("session_container", ""), str) and \
+                r.get("session_container", "") else os.path.basename(str(r.root))
+            s.at[i, "out_base"] = r.out_base + "__" + nm.safe(tag, 30)
+    s = unique_out_bases(s)
+    s["out_tif"] = s.apply(lambda r: os.path.join(out_root, r.out_folder, "tif", r.out_base + ".ome.tif")
+                           if r.action == "convert" else "", axis=1)
+    s["out_png_dir"] = s.apply(lambda r: os.path.join(out_root, r.out_folder, "png")
+                               if r.action == "convert" else "", axis=1)
+    # Windows MAX_PATH guard (260): longest file this series will produce
+    s["max_path_len"] = s.apply(lambda r: max(
+        len(os.path.join(r.out_png_dir, r.out_base + "__ch00_" + "x" * 30 + "_magenta__Tmax.png")),
+        len(os.path.join(out_root, r.out_folder, "meta", r.out_base + ".original_metadata.json")))
+        if r.action == "convert" else 0, axis=1)
+    if (s.max_path_len > 250).any():
+        raise ValueError("output paths > 250 characters; shorten output_root or descriptions:\n"
+                         + "\n".join(s[s.max_path_len > 250].out_base))
+    return s

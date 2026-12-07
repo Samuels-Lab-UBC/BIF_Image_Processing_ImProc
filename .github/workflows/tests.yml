@@ -1,0 +1,129 @@
+# ImProc test workflow.
+# Purpose : run each arm's offline unit tests, on synthetic data only, in the arm's own pinned
+#           conda environment (environment-<arm>.yml), on every pull request and every push to main.
+#           An arm whose environment file is absent on a branch is skipped.
+# Inputs  : the repository tree only. No microscope data, no secrets, no network use by the tests.
+# Run by hand: Actions tab -> "tests" -> "Run workflow" (optionally on any branch).
+# Locally : conda env create -f environment-<arm>.yml ; conda activate <arm> ; then, from the repository root,
+#           python -m unittest discover -s tests/lmproc -v        (lmproc environment)
+#           python -m unittest discover -s tests/emproc -t . -v   (emproc environment)
+#           python -m unittest discover -s tests/improc -t . -v ; python -m unittest discover -s tests/tools -t . -v
+# Notes   : Windows runners, because the lock files (environment-<arm>.lock.txt) were taken on win-64.
+#           The private-reference scan needs a term list kept outside this repository and is NOT run here.
+# Credit  : Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: ${{ matrix.arm }} (windows)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [emproc, lmproc]
+    env:
+      PYTHONUTF8: "1"
+      MPLBACKEND: Agg
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Does this arm exist on this branch?
+        id: present
+        run: |
+          if [ -f "environment-${{ matrix.arm }}.yml" ] && [ -d "tests/${{ matrix.arm }}" ]; then
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "yes=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::environment-${{ matrix.arm }}.yml or tests/${{ matrix.arm }} absent; arm skipped"
+          fi
+
+      - name: Create the pinned environment
+        if: steps.present.outputs.yes == 'true'
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-file: environment-${{ matrix.arm }}.yml
+          cache-environment: true
+          init-shell: bash
+
+      - name: Record the environment
+        if: steps.present.outputs.yes == 'true'
+        run: |
+          python --version
+          micromamba list > "env-${{ matrix.arm }}-ci.txt"
+          wc -l "env-${{ matrix.arm }}-ci.txt"
+
+      - name: Unit tests of the arm
+        if: steps.present.outputs.yes == 'true'
+        run: |
+          # tests/<x> that is a package (has __init__.py) is discovered from the repository root (-t .)
+          if [ -f "tests/${{ matrix.arm }}/__init__.py" ]; then TOP="-t ."; else TOP=""; fi
+          set +e
+          python -m unittest discover -s tests/${{ matrix.arm }} $TOP -v > "ut.txt" 2>&1
+          status=$?
+          set -e
+          cat ut.txt
+          n=$(grep -Eo '^Ran [0-9]+ tests?' ut.txt | grep -Eo '[0-9]+' | tail -1)
+          s=$(grep -Eo 'skipped=[0-9]+' ut.txt | grep -Eo '[0-9]+' | tail -1)
+          echo "::notice title=tests/${{ matrix.arm }}::Ran ${n:-0} tests, skipped ${s:-0}, unittest exit $status"
+          # Python 3.11 exits 0 when no test is found: refuse that
+          if [ "${n:-0}" -eq 0 ]; then echo "::error title=tests/${{ matrix.arm }}::no tests discovered"; exit 1; fi
+          exit $status
+
+      - name: Unit tests of the provenance package
+        if: steps.present.outputs.yes == 'true' && hashFiles('tests/improc/*.py') != ''
+        run: |
+          # tests/<x> that is a package (has __init__.py) is discovered from the repository root (-t .)
+          if [ -f "tests/improc/__init__.py" ]; then TOP="-t ."; else TOP=""; fi
+          set +e
+          python -m unittest discover -s tests/improc $TOP -v > "ut.txt" 2>&1
+          status=$?
+          set -e
+          cat ut.txt
+          n=$(grep -Eo '^Ran [0-9]+ tests?' ut.txt | grep -Eo '[0-9]+' | tail -1)
+          s=$(grep -Eo 'skipped=[0-9]+' ut.txt | grep -Eo '[0-9]+' | tail -1)
+          echo "::notice title=tests/improc::Ran ${n:-0} tests, skipped ${s:-0}, unittest exit $status"
+          # Python 3.11 exits 0 when no test is found: refuse that
+          if [ "${n:-0}" -eq 0 ]; then echo "::error title=tests/improc::no tests discovered"; exit 1; fi
+          exit $status
+
+      - name: Unit tests of the repository tools
+        if: steps.present.outputs.yes == 'true' && hashFiles('tests/tools/*.py') != ''
+        run: |
+          # tests/<x> that is a package (has __init__.py) is discovered from the repository root (-t .)
+          if [ -f "tests/tools/__init__.py" ]; then TOP="-t ."; else TOP=""; fi
+          set +e
+          python -m unittest discover -s tests/tools $TOP -v > "ut.txt" 2>&1
+          status=$?
+          set -e
+          cat ut.txt
+          n=$(grep -Eo '^Ran [0-9]+ tests?' ut.txt | grep -Eo '[0-9]+' | tail -1)
+          s=$(grep -Eo 'skipped=[0-9]+' ut.txt | grep -Eo '[0-9]+' | tail -1)
+          echo "::notice title=tests/tools::Ran ${n:-0} tests, skipped ${s:-0}, unittest exit $status"
+          # Python 3.11 exits 0 when no test is found: refuse that
+          if [ "${n:-0}" -eq 0 ]; then echo "::error title=tests/tools::no tests discovered"; exit 1; fi
+          exit $status
+
+      - name: Keep the environment listing
+        if: always() && steps.present.outputs.yes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: env-${{ matrix.arm }}-ci
+          path: env-${{ matrix.arm }}-ci.txt
+          retention-days: 30
+
+  # A maintainer-only term scan (.github/scripts/pointer_scan.py, tools/check_private_refs.py) is not part of
+  # this workflow: it needs a private list of terms, which cannot be held in a public repository, and pull
+  # requests from forks receive no secrets.

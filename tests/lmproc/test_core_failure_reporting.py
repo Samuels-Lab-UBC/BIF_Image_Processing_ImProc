@@ -1,0 +1,822 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+Regression tests: failures and unverified results of the lmproc pipeline and its two tools must never be
+reported as success (exit code 0 or status 'ok'). Each test fails on the code before its correction.
+
+  A1   catalog   output names unique case-insensitively; already_done() only for the series' own record
+  A2   analyse   a spectral or FLIM track that raised: status not 'ok', counted, logged FAILED, retried
+  A3   crosscheck_lif  exit 1 on MISMATCH / no match / ERROR / nothing to check; one bad file does not stop it
+  B3   convert   a failed --force re-conversion leaves no older file under the good name
+  B4   render    a missing file of a series recorded as converted is a failure
+  B5   combine   failures reach the exit code; unverified series are not combined; page count before replace
+  B6   catalog   unreadable vendor files and source folders reach the exit code
+  B7   cli       empty selection exits 1; invalid regular expression and negative --limit exit 2
+  B8   report    methods text states failed / not-run counts; worked_up_images.csv holds verified images only
+  B9   qa_full_run  finds __analysis.json under analysis.output_root
+  B11  bf        a length in pixel / reference-frame units is uncalibrated (None)
+  C3   cli       the run cannot start (JVM): exit 2 with one line
+  C4   cli       --steps report exits 1 when the report counts failed series
+  G4   cli       a configuration that is not valid YAML: exit 2 with one line naming the file
+  G5   convert   module header names the writer and what gates 'passed'
+  C5   cli       the missing-template hint clones the release of the installed code
+
+Synthetic data only, generated here; no network. One test (B11, Bio-Formats units) needs Java and skips cleanly
+without it; every other test runs without Java (Bio-Formats objects are replaced by small stand-ins).
+
+    python -m unittest discover -s tests/lmproc -p test_core_failure_reporting.py -v      (repository root, env lmproc)
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import argparse
+import contextlib
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+import warnings
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, REPO)
+
+import lmproc  # noqa: E402
+from lmproc import analysis as an  # noqa: E402
+from lmproc import catalog as cat  # noqa: E402
+from lmproc import cli  # noqa: E402
+from lmproc import spectral as spx  # noqa: E402
+
+TEMPLATE = os.path.join(REPO, "config", "lmproc", "pipeline.example.yaml")
+VERSIONS = {"lmproc": "test", "git_commit": None, "git_tree_lmproc": "test"}
+RENDER_CFG = {"max_png_px": 8192, "fl_percentiles": [1, 99.99], "tl_percentiles": [0.5, 99.5],
+              "merges": {"merge_all": {"colours": ["*", "TL"]}}, "single_channels": True}
+
+
+def template_cfg(tmp):
+    """The configuration template with its placeholders filled by paths under tmp."""
+    with open(TEMPLATE, encoding="utf8") as fh:
+        c = yaml.safe_load(fh)
+    c.update(sources=[os.path.join(tmp, "src")], output_root=os.path.join(tmp, "out"),
+             work_dir=os.path.join(tmp, "out", "_pipeline"), config_dir=os.path.join(tmp, "cfg"),
+             timezone="Etc/GMT+8")
+    return c
+
+
+def write_cfg(tmp, c=None):
+    p = os.path.join(tmp, "pipeline.yaml")
+    with open(p, "w", encoding="utf8") as fh:
+        yaml.safe_dump(c or template_cfg(tmp), fh)
+    return p
+
+
+def run_main(argv, start_jvm=None, steps_result=None):
+    """cli.main with Java and the steps replaced; returns (code, run_steps mock, stderr text)."""
+    err = io.StringIO()
+    with mock.patch("lmproc.bf.start_jvm", side_effect=start_jvm), \
+            mock.patch.object(cli, "collect_versions", return_value={"lmproc": "test"}), \
+            mock.patch.object(cli, "run_steps", return_value=steps_result or {}) as rs, \
+            contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(argv)
+    return code, rs, err.getvalue()
+
+
+def ns(**kw):
+    """The argparse namespace run_steps reads."""
+    d = dict(match=None, match_base=None, limit=None, force=False, combine=False)
+    d.update(kw)
+    return argparse.Namespace(**d)
+
+
+def converted_row(root, base="img_01", folder="2030_01_01_Ab_test", path="source.vsi", series=0):
+    """Catalogue row of one series to convert, with its tif/ and meta/ folders created."""
+    sess = os.path.join(root, folder)
+    for d in ("tif", "meta"):
+        os.makedirs(os.path.join(sess, d), exist_ok=True)
+    return dict(action="convert", series=series, out_base=base, out_folder=folder, path=path, name="img",
+                file_class="raw", out_tif=os.path.join(sess, "tif", base + ".ome.tif"),
+                out_png_dir=os.path.join(sess, "png"), construct="")
+
+
+def write_record(row, **rec):
+    p = os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta", row["out_base"] + ".conversion.json")
+    with open(p, "w", encoding="utf8") as fh:
+        json.dump(rec, fh)
+    return p
+
+
+def read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def write_catalog(wd, rows):
+    os.makedirs(wd, exist_ok=True)
+    pd.DataFrame(rows).to_csv(os.path.join(wd, "catalog_series.csv"), index=False)
+
+
+def java_missing() -> str:
+    """Reason when JPype / Java / Bio-Formats are unavailable ('' when all are present)."""
+    try:
+        import jpype  # noqa: F401
+        from lmproc.bf import find_bioformats_jar, find_jvm
+        find_bioformats_jar()
+        jvm = find_jvm()
+        return "" if jvm and os.path.exists(jvm) else "no JVM found"
+    except Exception as e:  # noqa: BLE001 - any failure to locate Java = skip
+        return f"Bio-Formats/JVM unavailable: {e}"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class TestOutputNames(unittest.TestCase):
+    """A1. Two series never share one output file; names that did not clash are unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lmproc_names_")
+        with open(TEMPLATE, encoding="utf8") as fh:
+            self.cfg = yaml.safe_load(fh)
+        # output_root only builds path strings; a short one keeps the MAX_PATH guard quiet
+        self.cfg.update(timezone="Etc/GMT+8", config_dir=self.tmp, work_dir=os.path.join(self.tmp, "wd"),
+                        output_root=os.path.splitdrive(self.tmp)[0] + os.sep + "o")
+
+    @staticmethod
+    def row(root, rel, **kw):
+        sess = rel.split("/")[0]
+        f = rel.split("/")[-1]
+        r = dict(series=0, name="img", size_x=64, size_y=64, size_z=1, size_c=1, size_t=1, channels="[]",
+                 enrich="{}", action="convert", series_class="", derived_rule="", parent_acquisition="",
+                 acquisition_date="2030-01-05T20:00:00", path=root + "/" + rel, rel=rel.replace("/", os.sep),
+                 root=root, session=sess, file_class="raw", stem=os.path.splitext(f)[0], ext=".vsi", payload_bytes=1)
+        r.update(kw)
+        return r
+
+    def names(self, rows):
+        s = cat.assign_dates_and_names(pd.DataFrame(rows), self.cfg, all_sessions=sorted({r["session"] for r in rows}))
+        return s[s.action == "convert"]
+
+    def test_clashing_names_get_distinct_files(self):
+        sess = "2030_01_05_assay"
+        rows = [self.row("R", f"{sess}/cell 1.vsi"), self.row("R", f"{sess}/cell_1.vsi"),     # punctuation
+                self.row("R", f"{sess}/Cell2.vsi"), self.row("R", f"{sess}/cell2.vsi"),       # case only
+                self.row("D/Microscopy", f"{sess}/a.vsi"), self.row("E/Microscopy", f"{sess}/a.vsi"),   # two roots
+                self.row("R", f"{sess}/other.vsi")]
+        conv = self.names(rows)
+        keys = [p.casefold() for p in conv.out_tif]
+        self.assertEqual(len(set(keys)), len(rows), conv.out_tif.tolist())
+        self.assertEqual(conv[conv.stem == "other"].out_base.tolist(), ["other"])         # unchanged
+        again = self.names(rows)                                                          # deterministic
+        self.assertEqual(again.out_base.tolist(), conv.out_base.tolist())
+
+    def test_unresolvable_clash_stops_before_conversion(self):
+        r = dict(action="convert", out_folder="f", out_base="x", path="p.vsi", series=0)
+        with self.assertRaisesRegex(ValueError, "not unique"):
+            cat.unique_out_bases(pd.DataFrame([r, dict(r)]))
+
+    def test_already_done_needs_the_record_of_this_series(self):
+        from lmproc.convert import already_done
+        with tempfile.TemporaryDirectory() as tmp:
+            row = converted_row(tmp, path="a.vsi")
+            with open(row["out_tif"], "wb") as fh:
+                fh.write(b"x" * 10)
+            write_record(row, status="ok", output_bytes=10, source="a.vsi", source_series=0)
+            self.assertTrue(already_done(row))
+            self.assertTrue(already_done(dict(row, series=np.int64(0))))
+            self.assertFalse(already_done(dict(row, path="b.vsi")))           # another file's record
+            self.assertFalse(already_done(dict(row, series=1)))               # another series' record
+
+
+# ---------------------------------------------------------------------------------------------------------------
+@contextlib.contextmanager
+def flim_module(fn):
+    """lmproc.flim replaced by a module whose analyse_lif_flim is fn (None: the import fails)."""
+    saved = sys.modules.pop("lmproc.flim", None)
+    had = hasattr(lmproc, "flim")
+    saved_attr = getattr(lmproc, "flim", None)
+    if had:
+        delattr(lmproc, "flim")
+    try:
+        if fn is None:
+            sys.modules["lmproc.flim"] = None                    # import -> ImportError
+        else:
+            fake = types.ModuleType("lmproc.flim")
+            fake.analyse_lif_flim = fn
+            sys.modules["lmproc.flim"] = fake
+            lmproc.flim = fake
+        yield
+    finally:
+        sys.modules.pop("lmproc.flim", None)
+        if hasattr(lmproc, "flim"):
+            delattr(lmproc, "flim")
+        if saved is not None:
+            sys.modules["lmproc.flim"] = saved
+        if had:
+            lmproc.flim = saved_attr
+
+
+NO_SPECTRAL = {"index": [], "skipped": [], "missing": []}
+
+
+class TestAnalysisStatus(unittest.TestCase):
+    """A2. A track that raised makes the series not 'ok'; skips by design keep it 'ok'."""
+
+    def setUp(self):
+        import tifffile
+        self.tmp = tempfile.mkdtemp(prefix="lmproc_an_")
+        with open(TEMPLATE, encoding="utf8") as fh:
+            self.cfg = yaml.safe_load(fh)
+        self.cfg.update(output_root=self.tmp, work_dir=os.path.join(self.tmp, "_pipeline"))
+        self.acfg = an.settings(self.cfg, REPO)
+        self.wd = self.cfg["work_dir"]
+        os.makedirs(self.wd, exist_ok=True)
+
+        def make(base, path):
+            r = converted_row(self.tmp, base=base, path=path)
+            r.update(channels=json.dumps([dict(index=0, name="GFP", role="FL", colour="green")]),
+                     series_class="raw")
+            d = np.zeros((2, 1, 24, 32), np.uint16) + 100
+            d[:, 0, 4:12, 4:20] = 900
+            tifffile.imwrite(r["out_tif"], d, ome=True, metadata={"axes": "ZCYX", "PhysicalSizeX": 0.5,
+                                                                   "PhysicalSizeY": 0.5, "PhysicalSizeZ": 1.0})
+            write_record(r, status="ok", plane_sha256=["a", "b"])
+            return r
+        self.vsi = make("v1", "raw/img.vsi")
+        self.lif = make("l1", "raw/proj.lif")
+
+    def status_of(self, row):
+        with open(os.path.join(an.analysis_dir(row, self.acfg), row["out_base"] + "__analysis.json"),
+                  encoding="utf8") as fh:
+            return json.load(fh)["status"]
+
+    def test_spectral_error_is_failed_logged_and_retried(self):
+        series = pd.DataFrame([self.vsi])
+        logs = []
+        with mock.patch.object(spx, "analyse_spectral", side_effect=RuntimeError("malformed spectral block")):
+            res = an.analyse_series(self.vsi, self.cfg, VERSIONS, self.acfg)
+            self.assertNotEqual(res["status"], "ok")
+            self.assertTrue(res["errors"])
+            n_fail = cli.run_analyse(ns(), self.cfg, self.wd, series, series, VERSIONS, logs.append)
+        self.assertEqual(n_fail, 1)
+        self.assertNotEqual(self.status_of(self.vsi), "ok")
+        self.assertFalse([x for x in logs if x.startswith("analyse OK")])
+        self.assertTrue([x for x in logs if x.startswith("analyse FAILED")])
+        self.assertFalse(an.already_analysed(self.vsi, self.acfg))                 # retried next time
+        logs.clear()
+        self.assertEqual(cli.run_analyse(ns(), self.cfg, self.wd, series, series, VERSIONS, logs.append), 0)
+        self.assertEqual(self.status_of(self.vsi), "ok")
+        self.assertTrue([x for x in logs if x.startswith("analyse OK")])
+
+    def run_flim(self, images, fn):
+        with mock.patch.object(spx, "analyse_spectral", return_value=NO_SPECTRAL), \
+                mock.patch.object(an, "flim_images_of", **images), flim_module(fn):
+            return an.analyse_series(self.lif, self.cfg, VERSIONS, self.acfg, log=lambda *x: None)
+
+    def test_flim_failures_are_not_ok(self):
+        def raises(*a):
+            raise RuntimeError("fit diverged")
+        for name, images, fn in (("LIF structure unreadable", dict(side_effect=OSError("truncated")), raises),
+                                 ("FLIM module unavailable", dict(return_value=["img/FLIM"]), None),
+                                 ("FLIM image raised", dict(return_value=["img/FLIM"]), raises)):
+            res = self.run_flim(images, fn)
+            self.assertNotEqual(res["status"], "ok", name)
+            self.assertNotEqual(self.status_of(self.lif), "ok", name)
+
+    def test_flim_skips_by_design_stay_ok(self):
+        def skipped(*a):
+            return [dict(file="", kind="flim_decay_fit+phasor", channel=1, skipped="no decay histogram stored")]
+        for name, images in (("not a FLIM acquisition", dict(return_value=[])),
+                             ("product not makeable", dict(return_value=["img/FLIM"]))):
+            res = self.run_flim(images, skipped)
+            self.assertEqual(res["status"], "ok", name)
+            self.assertEqual(self.status_of(self.lif), "ok", name)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class FakeLifImage:
+    def __init__(self, name, planes):
+        self.name, self.path, self.dims, self.uuid = name, name, ("Z", "Y", "X"), None
+        self._planes = planes
+
+    def asarray(self):
+        return self._planes
+
+
+class FakeLifFile:
+    """liffile.LifFile stand-in: images per file name; 'bad*.lif' cannot be opened."""
+    FILES = {}
+
+    def __init__(self, path):
+        if os.path.basename(path).startswith("bad"):
+            raise OSError(f"truncated LIF: {path}")
+        self.images = FakeLifFile.FILES[os.path.basename(path)]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class FakeSource:
+    """lmproc.bf.Source stand-in: one series per catalogue row; 'mismatch.lif' decodes plane 1 differently."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def series_info(self, s):
+        name = "absent" if os.path.basename(self.path).startswith("nomatch") else "img"
+        return {"name": name, "image_count": 2}
+
+    def zct(self, s, i):
+        return (i, 0, 0)
+
+    def read_plane(self, s, i):
+        p = PLANES[i].copy()
+        if os.path.basename(self.path).startswith("mismatch") and i == 1:
+            p[0, 0] += 1
+        return p
+
+
+PLANES = np.arange(2 * 4 * 5, dtype=np.uint16).reshape(2, 4, 5)
+
+
+class TestCrosscheckLif(unittest.TestCase):
+    """A3. Exit code 1 for anything that is not 'identical'; one unreadable file is a row, not a crash."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lmproc_xc_")
+        FakeLifFile.FILES = {n: [FakeLifImage("img", PLANES)] for n in ("good.lif", "mismatch.lif", "nomatch.lif")}
+        self.fake_liffile = types.ModuleType("liffile")
+        self.fake_liffile.LifFile = FakeLifFile
+
+    def catalog(self, names, ext=".lif"):
+        rows = []
+        for n in names:
+            for s in ((0, 1) if n.startswith("bad") else (0,)):
+                rows.append(dict(path=os.path.join(self.tmp, n), ext=ext, action="convert", series=s))
+        p = os.path.join(self.tmp, "catalog_series.csv")
+        pd.DataFrame(rows).to_csv(p, index=False)
+        return p
+
+    def run_tool(self, names, ext=".lif"):
+        from lmproc.tools import crosscheck_lif as cc
+        out = os.path.join(self.tmp, "reports", "lif_crosscheck.csv")
+        buf = io.StringIO()
+        with mock.patch.object(cc, "start_jvm"), mock.patch.object(cc, "Source", FakeSource), \
+                mock.patch.dict(sys.modules, {"liffile": self.fake_liffile}), contextlib.redirect_stdout(buf):
+            code = cc.main(["--catalog", self.catalog(names, ext), "--out", out])
+        return code, pd.read_csv(out), buf.getvalue()
+
+    def test_identical_is_0(self):
+        code, df, text = self.run_tool(["good.lif"])
+        self.assertEqual(code, 0)
+        self.assertEqual(df.status.tolist(), ["identical"])
+        self.assertIn("ALL IDENTICAL", text)
+
+    def test_every_other_status_is_1_and_every_file_is_checked(self):
+        code, df, text = self.run_tool(["bad.lif", "good.lif", "mismatch.lif", "nomatch.lif"])
+        self.assertEqual(code, 1)
+        self.assertEqual(sorted(df.status), sorted(["ERROR", "ERROR", "identical", "MISMATCH", "no liffile match"]))
+        self.assertEqual(sorted(df[df.status == "ERROR"].series), [0, 1])          # both series of bad.lif
+        self.assertIn("SEE MISMATCHES", text)
+
+    def test_nothing_to_check_is_1_not_verified(self):
+        code, df, text = self.run_tool(["x.vsi"], ext=".vsi")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(df), 0)
+        self.assertIn("NOT VERIFIED", text)
+
+    def test_module_exit_code(self):
+        p = self.catalog(["mismatch.lif"])
+        argv = ["crosscheck_lif", "--catalog", p, "--out", os.path.join(self.tmp, "o.csv")]
+        with mock.patch("lmproc.bf.start_jvm"), mock.patch("lmproc.bf.Source", FakeSource), \
+                mock.patch.dict(sys.modules, {"liffile": self.fake_liffile}), mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)          # module already imported by another test
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_module("lmproc.tools.crosscheck_lif", run_name="__main__")
+        self.assertEqual(cm.exception.code, 1)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class FakeVendorSource:
+    """lmproc.bf.Source stand-in for convert_series: 2 channels of 16 x 20 uint8 pixels."""
+    DATA = np.random.default_rng(3).integers(0, 255, size=(2, 16, 20), dtype=np.uint8)
+
+    def series_info(self, s):
+        return dict(size_x=20, size_y=16, size_z=1, size_c=2, size_t=1, rgb_channel_count=1, image_count=2,
+                    pixel_type="uint8", physical_size_x_um=0.5, physical_size_y_um=0.5, physical_size_z_um=None,
+                    dimension_order="XYCZT", name="img", ome_channel_names=["a", "b"])
+
+    def zct(self, s, i):
+        return (0, i, 0)
+
+    def read_plane(self, s, i, *a):
+        return self.DATA[i]
+
+    def global_metadata(self):
+        return {}
+
+    def series_metadata(self, s):
+        return {}
+
+
+class TestFailedReconversion(unittest.TestCase):
+    """B3. After a --force re-conversion that fails verification, the good name holds no file."""
+
+    def convert(self, row, bf_passes):
+        from lmproc import convert as cv
+        cfg = {"tiff": {"zlib_level": 6, "threads": 1, "tile": 512, "tile_above": 2048, "bigtiff_above_gb": 3.5},
+               "render": {"max_png_px": 8192}}
+        prov = types.SimpleNamespace(embed_ome_xml=lambda xml, rec, validate=None: xml, record=lambda *a, **k: {})
+        with mock.patch.object(cv, "single_image_metadata", return_value=(None, None)), \
+                mock.patch.object(cv, "enrich_metadata", return_value={}), \
+                mock.patch.object(cv, "ome_xml_with_tiffdata", return_value=(b"<OME/>", True)), \
+                mock.patch.object(cv, "_prov", prov), mock.patch.object(cv, "final_names", return_value=["a", "b"]), \
+                mock.patch.object(cv, "verify_with_tifffile", return_value={"passed": True, "checks": {}}), \
+                mock.patch.object(cv, "verify_with_bioformats", return_value={"passed": bf_passes, "checks": {}}), \
+                mock.patch("lmproc.csmip.inherit_names", side_effect=lambda row, info, fn, chans, cfg: (chans, None)):
+            return cv.convert_series(FakeVendorSource(), row, cfg, {}, VERSIONS)
+
+    def test_failed_reconversion_moves_the_good_file_aside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            row = converted_row(tmp, base="img")
+            row.update(channels=json.dumps([dict(index=0, name="a"), dict(index=1, name="b")]), enrich="{}")
+            rep = self.convert(row, bf_passes=True)
+            self.assertEqual(rep["status"], "ok")
+            good = read_bytes(row["out_tif"])
+            rep = self.convert(row, bf_passes=False)                     # the --force re-run fails
+            self.assertEqual(rep["status"], "FAILED_VERIFICATION")
+            self.assertFalse(os.path.exists(row["out_tif"]))
+            self.assertTrue(os.path.exists(row["out_tif"][: -len(".ome.tif")] + ".FAILED.ome.tif"))
+            sup = os.path.join(os.path.dirname(row["out_tif"]), "_superseded")
+            kept = [f for f in os.listdir(sup) if f.endswith("__img.ome.tif")]
+            self.assertEqual(len(kept), 1)                               # moved aside, never deleted
+            self.assertEqual(read_bytes(os.path.join(sup, kept[0])), good)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class TestRenderMissingFile(unittest.TestCase):
+    """B4. A converted series (record 'ok') without its projection is a render failure."""
+
+    def test_missing_projection_of_a_converted_series_is_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = os.path.join(tmp, "_pipeline")
+            ok = converted_row(tmp, base="converted")
+            write_record(ok, status="ok")                                # recorded ok, no meta/<base>.proj.npz
+            never = converted_row(tmp, base="never_converted")           # no record at all
+            write_catalog(wd, [ok, never])
+            logs = []
+            failed = cli.run_steps(ns(), {"render": dict(RENDER_CFG, scale_bar={})}, wd, ["render"], VERSIONS,
+                                   logs.append)
+            self.assertEqual(failed["render"], 1)
+            sk = pd.read_csv(os.path.join(wd, "png_skipped.csv"))
+            self.assertEqual(sk.base.tolist(), ["converted"])
+            self.assertIn("render failed", sk.reason.iloc[0])
+            self.assertTrue([x for x in logs if "never_converted (not converted)" in x])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+def tiny_pdf(path, n_pages=1):
+    from pypdf import PdfWriter
+    w = PdfWriter()
+    for _ in range(n_pages):
+        w.add_blank_page(width=72, height=72)
+    with open(path, "wb") as fh:
+        w.write(fh)
+
+
+class TestCombine(unittest.TestCase):
+    """B5. combine failures reach the exit code; unverified series are not combined; page count before replace."""
+
+    def test_combine_failure_reaches_the_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            wd = cfg["work_dir"]
+            write_catalog(wd, [converted_row(cfg["output_root"])])
+            rows = [{"item": "img_01", "status": "write-failed"}]
+            with mock.patch("lmproc.combine.run_combine", return_value=rows):
+                failed = cli.run_steps(ns(combine=True), cfg, wd, ["analyse"], VERSIONS, lambda *x: None)
+            self.assertEqual(failed.get("combine"), 1)
+
+    def test_unverified_series_are_not_combined(self):
+        from lmproc import combine as cb
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            acfg = an.settings(cfg, REPO)
+            rows = {b: converted_row(tmp, base=b) for b in ("conv_failed", "ana_partial", "good")}
+            write_record(rows["conv_failed"], status="FAILED_VERIFICATION")
+            for b, st in (("ana_partial", "partial"), ("good", "ok")):
+                write_record(rows[b], status="ok")
+                d = an.analysis_dir(rows[b], acfg)
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, b + "__analysis.json"), "w", encoding="utf8") as fh:
+                    json.dump({"status": st}, fh)
+            calls = []
+
+            def fake_item(adir, base, *a, **k):
+                calls.append(base)
+                return {"item": base, "status": "ok"}
+            with mock.patch.object(cb, "combine_item", side_effect=fake_item):
+                q = cb.run_combine(pd.DataFrame(list(rows.values())), cfg["work_dir"], acfg, VERSIONS,
+                                   log=lambda *x: None)
+            self.assertEqual(calls, ["good"])
+            self.assertEqual({r["item"]: r["status"] for r in q},
+                             {"conv_failed": "not-verified", "ana_partial": "not-verified", "good": "ok"})
+
+    def test_page_mismatch_keeps_the_earlier_combined_pdf(self):
+        import pypdf
+        from lmproc import combine as cb
+        with tempfile.TemporaryDirectory() as tmp:
+            adir = os.path.join(tmp, "analysis")
+            os.makedirs(adir)
+            tiny_pdf(os.path.join(adir, "b__ch00_intensity.pdf"), 2)
+            out_dir = os.path.join(tmp, "analysis_ALL")
+            os.makedirs(out_dir)
+            earlier = os.path.join(out_dir, "b" + cb.ALL_SUFFIX)
+            tiny_pdf(earlier, 3)
+            before = read_bytes(earlier)
+            real_add = pypdf.PdfWriter.add_page
+
+            class OnePageTooMany(pypdf.PdfWriter):
+                """Writes the cover twice: the combined file has one page more than expected."""
+                def add_page(self, page, *a, **k):
+                    if not getattr(self, "_doubled", False):
+                        self._doubled = True
+                        real_add(self, page)
+                    return real_add(self, page, *a, **k)
+            with mock.patch("pypdf.PdfWriter", OnePageTooMany):
+                row = cb.combine_item(adir, "b", {}, ["b"], force=True, out_dir=out_dir)
+            self.assertEqual(row["status"], "page-mismatch")
+            self.assertEqual(read_bytes(earlier), before)                        # not replaced
+            self.assertFalse(os.path.exists(earlier + ".tmp"))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class TestCatalogFailures(unittest.TestCase):
+    """B6. Unreadable vendor files and source folders are failures of 'catalog' (documented stubs are not)."""
+
+    def test_build_catalog_counts_unreadable_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            files = pd.DataFrame([dict(root="R", path=os.path.join("R", n), rel=n, name=n,
+                                       ext=os.path.splitext(n)[1], bytes=b, payload_bytes=p, session="",
+                                       session_container="", rel_in_session=n, file_class="raw", reason="")
+                                  for n, b, p in (("bad.lif", 900, 900), ("stub.lif", 1000, 1000),
+                                                  ("header.vsi", 50, 50))])
+
+            def walk(*a, denied=None, **k):
+                denied.append(dict(path="R/locked", error="PermissionError: Access is denied", winerror=5, errno=13))
+                return files
+
+            def probe(r, cfg):
+                if r["name"] == "stub.lif":
+                    raise RuntimeError("FormatException: No images found")      # documented: empty LAS X stub
+                raise RuntimeError("Unexpected end of file")                    # bad.lif; header.vsi: header_only
+            same = lambda s, *a, **k: s                                         # noqa: E731
+            empty = lambda *a, **k: pd.DataFrame()                              # noqa: E731
+            with mock.patch.object(cat, "start_jvm"), mock.patch.object(cat, "walk_sources", side_effect=walk), \
+                    mock.patch.object(cat, "classify_files", return_value=files), \
+                    mock.patch.object(cat, "probe_file", side_effect=probe), \
+                    mock.patch.object(cat, "lif_series_duplicates", side_effect=same), \
+                    mock.patch.object(cat, "decoded_series_duplicates", side_effect=same), \
+                    mock.patch.object(cat, "missing_pixel_table", side_effect=empty), \
+                    mock.patch.object(cat, "duplicates_csv", side_effect=empty), \
+                    mock.patch.object(cat, "duplicate_series_csv", side_effect=empty):
+                res = cat.build_catalog(cfg, log=lambda *x: None)
+            cls = res["files"].set_index("name").file_class.to_dict()
+            self.assertEqual(cls, {"bad.lif": "unreadable", "stub.lif": "unreadable", "header.vsi": "header_only"})
+            self.assertEqual(res["n_unreadable"], 1)
+            self.assertEqual(len(res["denied"]), 1)
+
+    def test_catalog_failures_reach_the_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            wd = cfg["work_dir"]
+            write_catalog(wd, [dict(converted_row(cfg["output_root"]), action="skip:duplicate")])
+            os.makedirs(cfg["config_dir"])
+            pd.DataFrame([dict(session="s", date="2030-01-01", organism_confirmed="Ab")]).to_csv(
+                os.path.join(cfg["config_dir"], "sessions.csv"), index=False)
+            res = dict(files=pd.DataFrame(dict(file_class=["unreadable", "raw"])),
+                       series=pd.DataFrame(columns=["action", "series_class"]),
+                       denied=[dict(path="R/locked")], n_unreadable=1)
+            logs = []
+
+            def log(*x):
+                logs.append(" ".join(map(str, x)))
+            with mock.patch("lmproc.catalog.build_catalog", return_value=res):
+                failed = cli.run_steps(ns(), cfg, wd, ["catalog"], VERSIONS, log)
+            self.assertEqual(failed.get("catalog"), 2)
+            self.assertTrue([x for x in logs if x.startswith("catalog FAILED")])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class TestSelection(unittest.TestCase):
+    """B7. Nothing selected is exit code 1; invalid selection options are refused with 2 before anything starts."""
+
+    def test_invalid_options_are_2_and_nothing_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = write_cfg(tmp)
+            for extra in (["--match", "("], ["--match-base", "[a-"], ["--limit", "-1"]):
+                code, rs, err = run_main(["--config", p] + extra)
+                self.assertEqual(code, 2, extra)
+                rs.assert_not_called()
+                self.assertIn(extra[0], err)
+            code, rs, _ = run_main(["--config", p, "--limit", "0"])         # kept: 0 = no limit
+            self.assertEqual(code, 0)
+            self.assertEqual(rs.call_args[0][0].limit, 0)
+
+    def test_nothing_selected_is_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = os.path.join(tmp, "_pipeline")
+            for name, rows, opts in (("no match", [converted_row(tmp)], dict(match="no-such-source")),
+                                     ("no match-base", [converted_row(tmp)], dict(match_base="^zzz$")),
+                                     ("nothing to convert", [dict(converted_row(tmp), action="skip:duplicate")], {}),
+                                     ("empty catalogue", None, {})):
+                if rows is None:
+                    open(os.path.join(wd, "catalog_series.csv"), "w").close()
+                else:
+                    write_catalog(wd, rows)
+                logs = []
+                failed = cli.run_steps(ns(**opts), {}, wd, ["convert", "render", "analyse"], VERSIONS, logs.append)
+                self.assertEqual(failed, {"nothing_selected": 1}, name)
+                self.assertEqual(len([x for x in logs if x.startswith("NOT VERIFIED")]), 1, name)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class TestReport(unittest.TestCase):
+    """B8. Failed / not-run series are counted in the methods text and are not listed as processed images."""
+
+    def test_failed_and_not_run_series(self):
+        from lmproc import report as rp
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            wd = cfg["work_dir"]
+            out = cfg["output_root"]
+            rows = []
+            for b in ("ok_img", "failed_img", "not_run_img"):
+                r = converted_row(out, base=b, path=os.path.join("R", "s", b + ".vsi"))
+                r.update(channels=json.dumps([dict(index=0, name="GFP", role="FL", colour="green")]), enrich="{}",
+                         physical_size_x_um=0.5, physical_size_z_um=float("nan"), acq_local_date="2030-01-01",
+                         date_source="metadata", rel=os.path.join("s", b + ".vsi"), root="R", session="s",
+                         construct_window="", naming_status="CONFIRMED", size_x=8, size_y=8, size_z=1, size_c=1,
+                         size_t=1, pixel_type="uint16", ext=".vsi", series_class="raw")
+                rows.append(r)
+            write_record(rows[0], status="ok", output=rows[0]["out_tif"], output_bytes=100, uncompressed_bytes=200)
+            write_record(rows[1], status="FAILED_VERIFICATION", output_bytes=100, uncompressed_bytes=200,
+                         output=rows[1]["out_tif"].replace(".ome.tif", ".FAILED.ome.tif"))
+            write_catalog(wd, rows)
+            pd.DataFrame([dict(path=r["path"], file_class="raw", bytes=1, payload_bytes=1, reason="",
+                               converted_copy="") for r in rows]).to_csv(os.path.join(wd, "catalog_files.csv"),
+                                                                         index=False)
+            s = rp.build_reports(cfg, VERSIONS, log=lambda *x: None)
+            self.assertEqual((s["series_failed"], s["series_not_run"]), (1, 1))
+            rd = os.path.join(wd, "reports")
+            wu = pd.read_csv(os.path.join(rd, "worked_up_images.csv"))
+            other = pd.read_csv(os.path.join(rd, "worked_up_images_not_ok.csv"))
+            self.assertEqual(wu.image.tolist(), ["ok_img"])
+            self.assertEqual(sorted(other.status), ["FAILED_VERIFICATION", "NOT_RUN"])
+            self.assertEqual(list(other.columns), list(wu.columns))
+            with open(os.path.join(rd, "METHODS_batch_conversion.md"), encoding="utf8") as fh:
+                text = " ".join(fh.read().split())
+            self.assertIn("1 series failed verification and 1 series were not run", text)
+            clean = " ".join(rp.methods_text(dict(s, series_failed=0, series_not_run=0), cfg).split())
+            self.assertNotIn("failed verification and", clean)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class TestQaAnalysisRoot(unittest.TestCase):
+    """B9. qa_full_run reads __analysis.json where the analysis writes it with analysis.output_root set."""
+
+    def test_analysis_output_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, ana = os.path.join(tmp, "out"), os.path.join(tmp, "analysis_root")
+            row = converted_row(out)
+            wd = os.path.join(out, "_pipeline")
+            os.makedirs(os.path.join(wd, "reports"))
+            adir = os.path.join(ana, row["out_folder"], "analysis")
+            os.makedirs(adir)
+            fig = os.path.join(adir, row["out_base"] + "__ch00_intensity.png")
+            open(fig, "wb").close()
+            with open(os.path.join(adir, row["out_base"] + "__analysis.json"), "w", encoding="utf8") as fh:
+                json.dump({"status": "ok"}, fh)
+            write_record(row, status="ok")
+            write_catalog(wd, [row])
+            pd.DataFrame([dict(series=row["out_base"], kind="intensity", file=fig, scale_bar_um=10.0, notes="")]
+                         ).to_csv(os.path.join(wd, "reports", "analysis_index.csv"), index=False)
+            pd.DataFrame(columns=["png", "bar_um"]).to_csv(os.path.join(wd, "scale_bars.csv"), index=False)
+            cfg = os.path.join(tmp, "pipeline.yaml")
+            with open(cfg, "w", encoding="utf8") as fh:
+                yaml.safe_dump({"work_dir": wd, "output_root": out, "analysis": {"output_root": ana}}, fh)
+            r = subprocess.run([sys.executable, "-m", "lmproc.tools.qa_full_run", "--config", cfg], cwd=REPO,
+                               capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=REPO))
+            self.assertEqual(r.returncode, 0, r.stderr[-800:])
+            st = pd.read_csv(os.path.join(wd, "reports", "qa_series_status.csv"))
+            self.assertEqual(st.analysis.tolist(), ["ok"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class FakeLength:
+    """ome.units Length stand-in: value(unit) gives None when the unit cannot be converted (as Bio-Formats does)."""
+
+    def __init__(self, raw, um=None, raises=False):
+        self.raw, self.um, self.raises = raw, um, raises
+
+    def value(self, unit=None):
+        if unit is None:
+            return types.SimpleNamespace(doubleValue=lambda: self.raw)
+        if self.raises:
+            raise RuntimeError("no conversion")
+        return None if self.um is None else types.SimpleNamespace(doubleValue=lambda: self.um)
+
+
+class TestLengthUnits(unittest.TestCase):
+    """B11. A length that is not convertible to micrometres is uncalibrated (None), never the raw number."""
+
+    def test_unconvertible_unit_is_none(self):
+        from lmproc.bf import length_um
+        units = types.ModuleType("ome.units")
+        units.UNITS = types.SimpleNamespace(MICROMETER="um")
+        with mock.patch.dict(sys.modules, {"ome": types.ModuleType("ome"), "ome.units": units}):
+            self.assertIsNone(length_um(None))
+            self.assertEqual(length_um(FakeLength(500.0, um=0.5)), 0.5)
+            self.assertIsNone(length_um(FakeLength(1.0, um=None)))             # pixel / reference-frame unit
+            self.assertIsNone(length_um(FakeLength(1.0, raises=True)))
+
+    def test_bioformats_reference_frame(self):
+        why = java_missing()
+        if why:
+            self.skipTest(why)
+        from lmproc.bf import length_um, start_jvm
+        start_jvm("512m")
+        from java.lang import Double
+        from ome.units import UNITS
+        from ome.units.quantity import Length
+        self.assertIsNone(length_um(Length(Double(1.0), UNITS.REFERENCEFRAME)))
+        self.assertIsNone(length_um(Length(Double(1.0), UNITS.PIXEL)))
+        self.assertAlmostEqual(length_um(Length(Double(500.0), UNITS.NANOMETER)), 0.5)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+class TestStartAndConfig(unittest.TestCase):
+    """C3, G4, C4, C5: refusals before the start and the report's own count."""
+
+    def test_jvm_start_failure_is_2_with_one_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, rs, err = run_main(["--config", write_cfg(tmp)], start_jvm=RuntimeError("no JVM found"))
+            self.assertEqual(code, 2)
+            rs.assert_not_called()
+            self.assertEqual(len(err.strip().splitlines()), 1, err)
+            self.assertIn("could not start", err)
+
+    def test_invalid_yaml_is_2_with_one_line_naming_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "broken.yaml")
+            with open(p, "w", encoding="utf8") as fh:
+                fh.write("work_dir: [unclosed\nsteps: {\n")
+            code, rs, err = run_main(["--config", p])
+            self.assertEqual(code, 2)
+            rs.assert_not_called()
+            self.assertEqual(len(err.strip().splitlines()), 1, err)
+            self.assertIn(p, err)
+
+    def test_report_counts_failed_series(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            write_catalog(cfg["work_dir"], [converted_row(cfg["output_root"])])
+            s = dict(series_converted_ok=1, series_failed=2, series_not_run=0, ome_tiff_GB=0.0, png_files=0)
+            with mock.patch("lmproc.report.build_reports", return_value=s):
+                failed = cli.run_steps(ns(), cfg, cfg["work_dir"], ["report"], VERSIONS, lambda *x: None)
+            self.assertEqual(failed.get("report"), 2)
+
+    def test_missing_template_hint_clones_the_installed_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(cli.ConfigError) as cm:
+                cli.allowed_keys(tmp)
+        self.assertIn(f"git clone --branch v{lmproc.__version__} --depth 1 "
+                      "https://github.com/reillyperovich/ImProc.git", str(cm.exception))
+
+    def test_convert_header_states_the_writer_and_the_gates(self):
+        from lmproc import convert as cv
+        doc = " ".join(cv.__doc__.split())
+        self.assertNotIn("OMETiffWriter,", doc)
+        self.assertIn("written by tifffile (TiffWriter)", doc)
+        self.assertIn("Recorded only, not part of 'passed'", doc)
+        self.assertIn("PhysicalSizeX is read back and recorded, not compared", doc)
+
+
+if __name__ == "__main__":
+    unittest.main()

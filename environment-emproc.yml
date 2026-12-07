@@ -1,0 +1,25 @@
+# Conda environment for emproc 1.0.0 (ImProc repository).
+# Purpose : pins every package that emproc, its tests and its figure script import.
+# Create  : conda env create -f environment-emproc.yml
+# Use     : conda activate emproc   then, from the repository root,   python -m unittest discover -s tests/emproc -t .
+#           (tests/improc and tests/tools run here too, with -t .; tests/lmproc needs environment-lmproc.yml)
+# Notes   : matplotlib-base is needed only by docs/emproc/vem/make_workflow_figure.py.
+#           The full list of packages and builds of the environment in which the tests were last run
+#           (Windows, 64-bit) is environment-emproc.lock.txt. No GPU package is needed by this version.
+#           This file pins the DIRECT dependencies only. Transitive packages are resolved when the environment is
+#           created, so a new build can get newer ones than the lock file records:
+#           this file does not reproduce the locked environment exactly.
+# Credit  : Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+name: emproc
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.18
+  - numpy=2.4.6
+  - pandas=3.1.1
+  - scipy=1.17.1
+  - scikit-image=0.25.2
+  - tifffile=2026.3.3
+  - pyyaml=6.0.3
+  - zstandard=0.25.0
+  - matplotlib-base=3.11.2

@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.qc.review_select -- draw the coded image sets for the blinded visual review, rounds 1 and 2 (step review-select).
+
+Purpose
+    An independent check of the intensity rule on the images themselves. Each selected image receives a random
+    code; codes are assigned after shuffling, so a code says nothing about the image.
+    Round 1 (seed review.seed_round1): every independent acquisition flagged 'above control' or 'candidate', every
+      'borderline' image, every positive control, every treated FLIM acquisition, one random stable
+      'not above control' treated image per (session, treatment) capped at review.round1_max_not_above, and
+      review.round1_n_references random usable reference images (blinded negatives).
+    Round 2 (seed review.seed_round2): every remaining treated independent acquisition with a resolved channel map
+      (frames that are mostly empty excluded), review.round2_n_references further random reference images, and
+      blind repeats of round 1 (review.round2_n_repeats_per_score scored S and as many scored A).
+      Round 2 needs the round-1 scores (<qc>/visual_review/visual_scores_blind.csv) and the round-1 key
+      (<qc>/visual_review/review_key_UNBLINDED.csv).
+    With --check the output is compared with the stored key in <qc>/visual_review/ (code, item, reason, channel).
+Inputs
+    --flags       intensity_flags.csv to draw from (default <qc>/intensity/intensity_flags.csv)
+    --assignment  control-assignment table (default <qc>/04_control_assignment.csv)
+    <qc>/03_acquisition_settings_per_channel.csv, <qc>/01_sheet_catalogue_reconciliation.csv
+Outputs
+    <out>/review_key_UNBLINDED.csv, <out>/render_list.csv                       (--round 1)
+    <out>/review_key_round2_UNBLINDED.csv, <out>/render_list_round2.csv         (--round 2)
+    The UNBLINDED keys must not be opened by the scorer before the scores are saved.
+Parameters
+    --qc DIR, --round 1|2, --out DIR (all required); --config YAML (review seeds are required; vocabulary);
+    --flags, --assignment, --check
+Exit code
+    0 written (and identical to the stored key with --check); 1 --check found a difference, or intensity-report
+    recorded failed hard checks in the folder of --flags (qa_checks.json; nothing is drawn); 2 configuration error or
+    --out inside the code repository. Without qa_checks.json the step runs and says so. Item ids are read as text.
+How to run
+    python -m lmproc.qc review-select --qc <qc folder> --round 1 --out <work folder>/review --config <yaml> [--check]
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import os, sys, json, argparse
+import numpy as np, pandas as pd
+
+# values of reference_class that mark reference images, and the sampling parameters: set by configure()
+REF_CLASSES = ["negative control", "untreated tissue", "unstained, same session"]
+P = dict(seed_round1=None, seed_round2=None, round1_max_not_above=40, round1_n_references=30, round2_n_references=20,
+         round2_n_repeats_per_score=5, round2_repeat_random_state=1)
+
+
+def configure(cfg: dict) -> None:
+    """Reference classes and review parameters from the configuration (lmproc.qc.config)."""
+    global REF_CLASSES
+    REF_CLASSES = list(cfg["vocabulary"]["reference_classes"])
+    P.update(cfg["review"])
+CA_COLS = ["item_id", "ch_family", "control_tier", "expected_channels", "fl_classes", "tif_path", "flim", "channel_map_status", "objective", "assessability"]
+
+
+def load(qc, flags, assignment):
+    from lmproc.qc.schema import ID_DTYPES                       # item ids are text
+    IF = pd.read_csv(flags, low_memory=False, dtype=ID_DTYPES)
+    CA = pd.read_csv(assignment, low_memory=False, dtype=ID_DTYPES)
+    D = IF.merge(CA[CA_COLS], on="item_id", validate="one_to_one")
+    ind = D[D.independent_observation.astype(str).str.lower().isin(["true", "1", "yes"])].copy()
+    SET = pd.read_csv(os.path.join(qc, "03_acquisition_settings_per_channel.csv"), low_memory=False, dtype=ID_DTYPES)
+    chs = {k: d.sort_values("channel")[["channel", "em_class", "name", "exposure_s"]].values.tolist() for k, d in SET.groupby("item_id")}
+    um = pd.read_csv(os.path.join(qc, "01_sheet_catalogue_reconciliation.csv"), dtype=ID_DTYPES).set_index("item_id").pixel_size_um_xyz.str.split(";").str[0]
+    return D, ind, chs, um
+
+
+def display_channel(r, chs):
+    """Expected channel for treated images; for references the green channel, else red, else the first fluorescence channel."""
+    if isinstance(r.expected_channels, str) and r.expected_channels: return int(str(r.expected_channels).split(";")[0])
+    c = chs.get(r.item_id, [])
+    for want in ("green", "red"):
+        for ch, k, n, e in c:
+            if k == want: return int(ch)
+    return int(c[0][0]) if c else -1
+
+
+def finish(key, chs, um):
+    key["display_channel"] = key.apply(lambda r: display_channel(r, chs), axis=1)
+    key["fl_channels"] = key.item_id.map(lambda i: json.dumps([[int(c), k] for c, k, n, e in chs.get(i, [])]))
+    key["um_per_px"] = key.item_id.map(um)
+    return key
+
+
+def usable_refs(ind):
+    return ind[ind.reference_class.fillna("").isin(REF_CLASSES) & (ind.assessability == "assessable") & ind.fl_classes.notna()]
+
+
+def round1(D, ind, chs, um):
+    rng = np.random.default_rng(P["seed_round1"]); sel = {}
+    def add(ids, why):
+        for i in ids: sel.setdefault(i, []).append(why)
+    add(ind[ind.flag == "above control"].item_id, "above control")
+    add(ind[ind.flag == "candidate"].item_id, "candidate")
+    add(ind[ind.stability == "borderline"].item_id, "borderline")
+    add(ind[ind.reference_class.fillna("").str.startswith("positive")].item_id, "positive control")
+    ft = ind[(ind.flim == "y") & (ind.reference_class.fillna("") == "") & ind.channel_map_status.str.startswith("resolved")]
+    add(ft.item_id, "FLIM treated")
+    # stratified random sample of stable 'not above control' treated images: one per (session, treatment), capped at 40
+    na = ind[(ind.flag == "not above control") & (ind.stability != "borderline") & (ind.reference_class.fillna("") == "") & ~ind.item_id.isin(sel)]
+    pick = [g.item_id.iloc[rng.integers(len(g))] for _, g in na.groupby(["session_folder", "treatment"])]
+    add(list(rng.permutation(pick))[:P["round1_max_not_above"]], "random not-above-control")
+    add(list(rng.permutation(usable_refs(ind).item_id.values))[:P["round1_n_references"]], "reference (blinded negative)")
+    key = pd.DataFrame({"item_id": list(sel), "why": ["; ".join(v) for v in sel.values()]}).merge(D, on="item_id", validate="one_to_one")
+    key = key.sample(frac=1, random_state=P["seed_round1"]).reset_index(drop=True); key.insert(0, "code", [f"V{i + 1:03d}" for i in range(len(key))])
+    return finish(key, chs, um)
+
+
+def round2(D, ind, chs, um, key1, scores1):
+    rng = np.random.default_rng(P["seed_round2"])
+    U = key1.merge(scores1, on="code", validate="one_to_one")
+    U["role"] = np.select([U.reference_class.fillna("").str.startswith("positive"), U.reference_class.fillna("") != ""], ["positive control", "reference (negative)"], default="treated")
+    rem = ind[(ind.reference_class.fillna("") == "") & ind.channel_map_status.fillna("").str.startswith("resolved") & ~ind.item_id.isin(U.item_id)
+              & (ind.assessability != "not assessable: frame mostly empty")]
+    sel = {i: "remaining treated" for i in rem.item_id}
+    refs = usable_refs(ind); refs = refs[~refs.item_id.isin(U.item_id)]
+    for i in list(rng.permutation(refs.item_id.values))[:P["round2_n_references"]]: sel[i] = "reference (blinded negative)"
+    nr, rs = P["round2_n_repeats_per_score"], P["round2_repeat_random_state"]
+    rep = pd.concat([U[(U.role == "treated") & (U.visual_score == "S")].sample(nr, random_state=rs), U[(U.role == "treated") & (U.visual_score == "A")].sample(nr, random_state=rs)])
+    key = pd.DataFrame({"item_id": list(sel), "why": list(sel.values())})
+    key = pd.concat([key, pd.DataFrame({"item_id": rep.item_id.values, "why": "blind repeat of round 1 (" + rep.code.values + ", " + rep.visual_score.values + ")"})], ignore_index=True)
+    key = key.merge(D, on="item_id", validate="many_to_one").sample(frac=1, random_state=P["seed_round2"]).reset_index(drop=True)
+    key.insert(0, "code", [f"W{i + 1:03d}" for i in range(len(key))])
+    return finish(key, chs, um)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m lmproc.qc review-select", description=__doc__.split("\n")[1])
+    ap.add_argument("--qc", required=True); ap.add_argument("--round", type=int, choices=(1, 2), required=True)
+    ap.add_argument("--out", required=True); ap.add_argument("--flags"); ap.add_argument("--assignment")
+    ap.add_argument("--check", action="store_true", help="compare code, item and reason with the stored key in <qc>/visual_review")
+    ap.add_argument("--config", default=None, help="YAML configuration (review seeds are required)")
+    a = ap.parse_args(argv)
+    from lmproc.qc.config import load_config, require
+    cfg = load_config(a.config)
+    require(cfg, f"review.seed_round{a.round}")
+    configure(cfg)
+    flags = a.flags or os.path.join(a.qc, "intensity", "intensity_flags.csv"); assignment = a.assignment or os.path.join(a.qc, "04_control_assignment.csv")
+    from lmproc.qc.guards import intensity_hard_checks, refuse_inside_repository
+    from lmproc.qc.schema import ID_DTYPES                       # item ids are text
+    refuse_inside_repository({"--out": a.out})
+    refusal, note = intensity_hard_checks(os.path.dirname(os.path.abspath(flags)))   # folder the flags come from
+    if refusal:
+        print(refusal, file=sys.stderr); return 1
+    print(note)
+    D, ind, chs, um = load(a.qc, flags, assignment); os.makedirs(a.out, exist_ok=True); vr = os.path.join(a.qc, "visual_review")
+    if a.round == 1:
+        key = round1(D, ind, chs, um); kname, rname, stored = "review_key_UNBLINDED.csv", "render_list.csv", "review_key_UNBLINDED.csv"
+        rcols = ["code", "item_id", "tif_path", "display_channel", "fl_channels", "um_per_px", "population_item", "signal_units", "ctrl_pooled_p99_9", "expected_channel"]
+    else:
+        k1 = pd.read_csv(os.path.join(vr, "review_key_UNBLINDED.csv"), low_memory=False, dtype=ID_DTYPES); s1 = pd.read_csv(os.path.join(vr, "visual_scores_blind.csv"))
+        key = round2(D, ind, chs, um, k1, s1); kname, rname, stored = "review_key_round2_UNBLINDED.csv", "render_list_round2.csv", "review_key_round2_UNBLINDED.csv"
+        rcols = ["code", "item_id", "tif_path", "display_channel", "fl_channels", "um_per_px"]
+    key.to_csv(os.path.join(a.out, kname), index=False); key[rcols].to_csv(os.path.join(a.out, rname), index=False)
+    print(f"round {a.round}: {len(key)} coded images -> {os.path.join(a.out, kname)}")
+    if a.check:
+        ref = pd.read_csv(os.path.join(vr, stored), low_memory=False, dtype=ID_DTYPES)
+        same = len(ref) == len(key) and all((ref[c].astype(str).values == key[c].astype(str).values).all() for c in ("code", "item_id", "why", "display_channel"))
+        print("identical to the stored key (code, item, reason, displayed channel):", same)
+        return 0 if same else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

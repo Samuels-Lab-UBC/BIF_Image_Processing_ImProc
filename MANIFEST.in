@@ -1,0 +1,44 @@
+# MANIFEST.in -- what the source distribution (sdist, improc_microscopy-<version>.tar.gz) contains
+# beyond the Python packages listed in pyproject.toml.
+#
+# Purpose : the sdist carries the licence and citation files, the documentation text, the conda
+#           environment files and the configuration templates a user copies to start a run.
+#           It does NOT carry the tests, figures, CI, agent notes or repository tools; those stay in
+#           the git repository. MANIFEST.in affects the sdist only: the wheel's contents are fixed by
+#           [tool.setuptools] packages / package-data in pyproject.toml.
+# Check   : python -m build --sdist ; tar -tzf dist/improc_microscopy-*.tar.gz
+# Credit  : Reilly J. Perovich, https://orcid.org/0009-0002-2767-9060
+
+# Licence, notices, citation, top-level documents.
+include LICENSE NOTICE THIRD_PARTY_NOTICES.md
+include README.md CITATION.cff CHANGELOG.md KNOWN_ISSUES.md RUNNING.md
+include pyproject.toml MANIFEST.in
+
+# Conda environments (the supported route for full functionality) and their lock files.
+include environment-*.yml environment-*.lock.txt
+
+# Configuration templates (copied by the user to a folder OUTSIDE the repository and filled in).
+recursive-include config *.example.yaml
+include config/lmproc/blocks/*.yaml
+
+# Package data (also listed in pyproject.toml so that it reaches the wheel).
+include lmproc/README.md emproc/README.md emproc/vem/README.md
+recursive-include lmproc/qc/references *
+
+# Dragonfly export macro: run inside Dragonfly, not importable; emproc.vem session-read looks for it
+# at macros/emproc/ of a source tree (or at session_read.macro_file).
+recursive-include macros *.py *.md
+
+# Documentation text only (no figures, no figure scripts).
+recursive-include docs *.md
+
+# Never in the sdist.
+prune tests
+prune docs/figures
+prune docs/lmproc/figures
+prune docs/emproc/vem/figures
+prune docs/emproc/sem/figures
+prune .github
+prune agents
+prune tools
+global-exclude *.py[cod] __pycache__ *.png *.svg *.pdf *.tif *.tiff *.lif *.mrc *.npz *.npy *.zip

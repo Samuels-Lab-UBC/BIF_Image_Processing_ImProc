@@ -1,0 +1,137 @@
+# FLIM analysis block (lmproc/flim.py). Merge into a run config under the key
+# `flim:` (or pass this block's content as cfg['flim']). Every parameter that
+# changes a FLIM output is here; lmproc/flim.py DEFAULTS are identical and are
+# used only for keys missing from an older config (tests/lmproc/test_flim.py checks
+# that this file and DEFAULTS agree). The values used are written into every
+# figure's JSON sidecar and into <base>__flim_summary.json.
+# Methods, equations, assumptions and limitations: docs/lmproc/FLIM_METHODS.md.
+# Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+flim:
+  # RAM budget (GB) for streaming raw per-pixel histograms and for reading
+  # large LAS X child images (read through a temporary memmap above 1/4 of it).
+  max_ram_gb: 8.0
+
+  display:
+    # Image panels are block-binned so that the longer side is <= max_px
+    # (photons summed; lifetimes photon-weighted means). Recorded per figure;
+    # the scale bar accounts for the binning (lmproc/scalebar.py).
+    max_px: 1024
+    # Brightness of lifetime maps = photons per (binned) pixel, LINEAR from 0
+    # to this percentile, clipped (no gamma, no log).
+    intensity_percentile: 99.5
+    # Colour range of lifetime maps: photon-weighted percentiles of the map
+    # over pixels >= lasx.min_photons_per_pixel. Linear colour scale.
+    tau_percentiles: [2.0, 98.0]
+    tau_cmap: viridis          # perceptually uniform, colour-blind safe
+    map_cmap: magma            # amplitude / chi-square / QC maps, phasor histogram
+    dpi: 300                   # PNG resolution; PDFs are vector (images embedded)
+    font_sizes: [8, 7, 6]      # base / legend / tick (pt)
+
+  lasx:
+    # Pixels with fewer photons (LAS X 'Phasor Intensity', photons/pixel) are
+    # excluded from map statistics and histograms (not from the maps).
+    min_photons_per_pixel: 10
+    hist_bins: 100
+    # Relative tolerance for the unit check of LAS X child images against the
+    # XML statistics of the same UniqueIdentifier (Minimum/Maximum, SI units).
+    unit_check_rtol: 0.02
+    # Render LAS X 'Phasor Plot' child as stored (a plot: no scale bar).
+    render_phasor_plot: true
+
+  fit:
+    # Decay source: auto = PTU export if found (ptu.search_dirs), else the
+    # whole-image decay LAS X stored in the XML; ptu = require a PTU export;
+    # lasx_stored_decay = always the XML decay.
+    source: auto
+    # Models fitted (number of exponential components). 3 is included because
+    # decays of complex samples on the Stellaris NDD detectors may not be described
+    # by 1-2 components; the selection rules below decide which is reported.
+    models: [1, 2, 3]
+    # Secondary excitation ('satellite') peak, seen in some Stellaris NDD decays
+    # several ns after the main pulse: auto = fit models with and
+    # without it when detect_satellite() finds one; on = always both; off = never.
+    satellite: auto
+    satellite_min_rel_height: 0.001  # rise above the value 3 bins earlier >= this x main peak
+    satellite_min_local_jump: 0.3    # ... and >= this x the value 3 bins earlier
+    satellite_min_delay_ns: 1.5      # searched only this long after the main peak
+    satellite_z: 5.0                 # rise must also exceed z x sqrt(counts)
+    # IRF models fitted (all candidates are reported; selection below):
+    #   gaussian = Gaussian, centre t0 and s.d. sigma fitted;
+    #   emg      = that Gaussian convolved with a one-sided exponential tail
+    #              tau_irf (fitted) - the diffusion tail of HyD detectors.
+    # The satellite peak (below) has its own amplitude ratio and position but
+    # shares the IRF shape.
+    irf_models: [gaussian, emg]
+    tau_irf_seed_ns: 0.1
+    tau_irf_bounds_ns: [0.003, 2.0]
+    # Candidate fits run in parallel processes (1 = serial). Results do not
+    # depend on this value.
+    n_workers: 6
+    # Tail fit (no reconvolution; periodic pile-up correction kept; t0 and the
+    # satellite r, t1 fixed from the selected reconvolution fit): window from
+    # the data peak + tail_start_fwhm x FWHM of the selected fit's IRF to
+    # tail_end_ns (null = last bin); if the selected fit has a satellite,
+    # [t1 - e0 FWHM, t1 + e1 FWHM] is excluded (e0, e1 below).
+    tail_models: [1, 2, 3]
+    tail_start_fwhm: 5.0
+    tail_end_ns: null
+    tail_satellite_exclusion_fwhm: [3.0, 5.0]
+    # Seed of t0/sigma: centroid/s.d. of the LAS X 'CalculatedInstrumentResponseFunctions'
+    # when stored, else the steepest rise and sigma_seed_ns. (Seeds only.)
+    t0_seed: lasx_calculated_irf
+    sigma_seed_ns: 0.08
+    sigma_bounds_ns: [0.005, 1.0]
+    tau_bounds_ns: [0.01, 50.0]
+    background: true                 # constant background b (photons/bin), fitted, >= 0
+    bin_nodes: 4                     # Gauss-Legendre nodes per TCSPC bin (bin integral)
+    fit_window_ns: null              # [start, end] in ns of the TCSPC window, or null = all bins
+    estimator: poisson_mle           # Poisson maximum likelihood (the only estimator implemented)
+    n_starts: 6                      # log-spaced tau seed grid size (tau_mean/10 .. x10)
+    max_starts: 10                   # cap on seed combinations (evenly thinned, deterministic)
+    max_iter: 400                    # per optimiser run
+    rel_tol: 1.0e-9                  # LM polish stop: NLL decrease < rel_tol x |NLL|
+    criterion: aic                   # aic | bic | aicc
+    delta_criterion_min: 10.0        # a more complex model must lower the criterion by >= this
+    min_amplitude_z: 2.0             # each alpha_i / SE(alpha_i) must be >= this (multi-exp)
+    min_tau_ratio: 1.15              # tau_{i+1} / tau_i >= this, else components degenerate
+    bound_rtol: 0.01                 # tau or sigma within 1 % of a bound -> invalid
+    min_photons: 10000               # fewer photons in the decay -> 'poor'
+    chi2_red_range: [0.8, 1.5]       # reduced Pearson chi2 outside -> 'poor'
+    # Sub-bin rule: any fitted component with
+    # tau < sub_bin_factor x TCSPC bin width (0.5 x 0.09697 = 0.0485 ns on the
+    # Stellaris) is flagged 'unresolved (sub-bin)' (CSV column resolution_flag);
+    # for such fits tau_int is the headline lifetime and tau_amp is reported
+    # but marked unstable (tau_amp_status). Otherwise the headline is
+    # headline_default. Both tau_amp and tau_int are always reported.
+    sub_bin_factor: 0.5
+    headline_default: tau_amp
+    # Raw per-pixel source only: pixels (per z-plane) with >= this many photons
+    # form the mask for the summed decay; the unmasked total is also reported.
+    mask_min_photons_per_pixel: 20
+    z_mode: sum_all_z                # sum_all_z | per_z (raw per-pixel source only)
+    # SEs: every parameter is reported with the statistical SE (inverse Fisher,
+    # '<x>_se') AND a systematics-aware SE ('<x>_se_sys' = SE x sqrt(chi2_red)
+    # when chi2_red > 1, else = SE). Not configurable.
+
+  phasor:
+    harmonic: 1                      # at the laser repetition frequency (80 MHz)
+    median_size: 3                   # phasorpy phasor_filter_median, size x size
+    median_repeat: 1
+    min_photons_per_pixel: 20        # after filtering (phasorpy phasor_threshold mean_min)
+    # Subtract the fitted background (photons/bin) from the summed decay before
+    # its phasor is computed (per-pixel phasors: no background subtraction).
+    subtract_background_summed: true
+    # Calibration WITHOUT a reference dye: divide by the phasor of the fitted
+    # Gaussian IRF passed through the identical binning (docs/lmproc/FLIM_METHODS.md).
+    calibration: fitted_gaussian_irf
+    # LAS X 'Phasor Real/Imaginary' are used per pixel only if their
+    # photon-weighted mean equals the raw phasor of the stored decay within this.
+    frame_check_tol: 0.01
+    hist_bins: 256
+
+  ptu:
+    # Folders searched (read-only) for LAS X FLIM/FCS 'Export Raw Data' PTU
+    # files; name: pattern with {image_path_safe} (image path, non
+    # [A-Za-z0-9._-] -> '_') and {lif_stem}. Needs the optional package ptufile.
+    search_dirs: []
+    name_pattern: "{image_path_safe}.ptu"

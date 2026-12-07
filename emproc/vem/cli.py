@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.vem.cli -- command line of vEmProc, the volume-EM arm of emproc (package emproc.vem).
+
+Purpose
+    Run one or more processing steps, in the order given, with one YAML configuration:
+
+        python -m emproc.vem --config config/emproc/vem/pipeline.example.yaml --steps all
+        python -m emproc.vem --config my.yaml --steps inventory,mrc,truez
+        python -m emproc.vem --config my.yaml --steps session-read --session other.ORSSession --tag other
+        python -m emproc.vem --list-steps
+
+Options
+    --config PATH     YAML configuration (see emproc.vem.config and config/emproc/vem/pipeline.example.yaml)
+    --steps LIST      comma-separated step names, or "all" (default). Names are written with
+                      hyphens; underscores are accepted.
+    --list-steps      print the step names with a one-line description and exit
+    --session PATH    use this session file instead of session.path of the configuration
+    --tag NAME        short name used in the output file names of the session steps instead of
+                      session.tag (default with --session: derived from the file name)
+
+Behaviour
+    * With --steps all, a step whose configuration section is absent is SKIPPED with a message;
+      that is not an error. A run in which no step ran at all (the configuration has no step
+      section) verified nothing: it is reported as NOT VERIFIED and the exit code is 1.
+    * A step named explicitly in --steps whose configuration section is absent is a
+      configuration error (exit code 2), reported before anything runs.
+      The sections of all requested steps are checked before the first step starts, so a
+      missing section or key is reported at once and not after a long run.
+    * Every step writes only into <work_dir>/<step name with underscores>/.
+    * If a step fails (it returns 1 or raises), the failure is reported and the remaining steps
+      still run; the exit code is then 1. A session file that is not a CAIFZ container (for
+      example an older ORSZ container) is reported in one line, not with a traceback.
+    * A checking step that had nothing to check (export-compare without an export manifest)
+      is reported as NOT VERIFIED, never as ok, and also makes the exit code 1.
+    * After each step the elapsed time and the peak memory of the process so far are printed
+      (measured, not estimated).
+Exit code
+    0  every step that ran succeeded (steps skipped under --steps all do not count) and at
+       least one step ran
+    1  at least one step failed or verified nothing (NOT VERIFIED), or no step ran
+    2  wrong command line or configuration, including a step named in --steps without its section
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import traceback
+
+from emproc import __version__
+from emproc.vem.config import ConfigError, load_config
+from emproc.vem.caifz import UnsupportedSessionFormat
+from emproc.vem.steps import NOT_VERIFIED, STEP_ORDER, cli_name, load_step
+from improc import provenance as _prov   # disclosed provenance manifest (docs/PROVENANCE.md)
+
+
+def peak_memory_gib() -> float | None:
+    """Peak resident memory of the current process in GiB, or None if it cannot be read.
+
+    Windows: PeakWorkingSetSize from K32GetProcessMemoryInfo. POSIX: ru_maxrss.
+    Used to report a measured memory figure instead of an estimate.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class _Counters(ctypes.Structure):
+                """PROCESS_MEMORY_COUNTERS structure of the Windows API (field order fixed by Windows)."""
+
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+            counters = _Counters()
+            counters.cb = ctypes.sizeof(_Counters)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Counters), wintypes.DWORD]
+            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+            if not k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return None
+            return counters.PeakWorkingSetSize / 2 ** 30
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss      # kilobytes on Linux, bytes on macOS
+        return peak / 2 ** 30 if sys.platform == "darwin" else peak / 2 ** 20
+    except Exception:
+        return None
+
+
+def step_summary(name: str) -> str:
+    """First paragraph of a step module's docstring (up to the first blank line), without the module name."""
+    lines = []
+    for line in (load_step(name).__doc__ or "").strip().splitlines():
+        if not line.strip():
+            break
+        lines.append(line.strip())
+    first = " ".join(lines)
+    return first.split("--", 1)[1].strip() if "--" in first else first
+
+
+def parse_steps(text: str) -> list[str]:
+    """Turn the --steps value into module names; ValueError names any unknown step."""
+    if text.strip().lower() == "all":
+        return list(STEP_ORDER)
+    names = [s.strip().replace("-", "_") for s in text.split(",") if s.strip()]
+    unknown = [s for s in names if s not in STEP_ORDER]
+    if unknown:
+        raise ValueError(f"unknown step(s) {[cli_name(s) for s in unknown]}; "
+                         f"known steps: {', '.join(cli_name(s) for s in STEP_ORDER)}")
+    if not names:
+        raise ValueError("no step named in --steps")
+    return names
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The argparse parser of `python -m emproc.vem` (options: see the module header)."""
+    ap = argparse.ArgumentParser(prog="python -m emproc.vem",
+                                 description="vEmProc: generic readers and processing steps for volume electron microscopy data.")
+    ap.add_argument("--config", help="YAML configuration file")
+    ap.add_argument("--steps", default="all", help='comma-separated step names or "all" (default)')
+    ap.add_argument("--list-steps", action="store_true", help="list the steps and exit")
+    ap.add_argument("--session", default=None, help="session file to use instead of session.path")
+    ap.add_argument("--tag", default=None, help="short name for output files instead of session.tag")
+    ap.add_argument("--version", action="version", version=f"emproc.vem {__version__}")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point; returns the process exit code (see the module header)."""
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.list_steps:
+        for name in STEP_ORDER:
+            print(f"{cli_name(name):<16s} {step_summary(name)}")
+        return 0
+    if not args.config:
+        ap.print_usage(sys.stderr)
+        print("error: --config is required (or use --list-steps)", file=sys.stderr)
+        return 2
+    try:
+        steps = parse_steps(args.steps)
+        explicit = args.steps.strip().lower() != "all"      # steps named one by one must all be configured
+        cfg = load_config(args.config, session=args.session, tag=args.tag)
+        todo = []
+        for name in steps:
+            if not cfg.has(name):
+                if explicit:
+                    raise ConfigError(f"step '{cli_name(name)}' is named in --steps but the configuration has no "
+                                      f"'{name}' section; add the section or leave the step out of --steps")
+                todo.append((name, False))
+                continue
+            cfg.check_step(name)                 # all problems are reported before anything runs
+            todo.append((name, True))
+    except (ConfigError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+
+    # provenance: <work_dir>/<step>/improc_manifest.json per step that ran (work_dir holds step folders only)
+    prov_roots = [cfg.work_dir / name for name, present in todo if present]
+    _prov.start_run(args.config)
+    prov_before = _prov.snapshot_roots(prov_roots)
+    results: list[tuple[str, str]] = []
+    for name, present in todo:
+        shown = cli_name(name)
+        if not present:
+            print(f"\n=== step {shown}: SKIPPED (the configuration has no '{name}' section) ===")
+            results.append((shown, "skipped"))
+            continue
+        print(f"\n=== step {shown} ===")
+        t0 = time.time()
+        try:
+            code = load_step(name).run(cfg)
+        except UnsupportedSessionFormat as err:  # a known limitation: one line, no traceback
+            print(f"error: {err}")
+            code = 1
+        except Exception:                        # report, then go on with the remaining steps
+            traceback.print_exc()
+            code = 1
+        status = "ok" if code == 0 else "NOT VERIFIED" if code == NOT_VERIFIED else "FAILED"
+        peak = peak_memory_gib()
+        print(f"--- step {shown}: {status}; elapsed {time.time() - t0:.1f} s; peak memory so far "
+              + (f"{peak:.2f} GiB" if peak is not None else "NOT MEASURED"))
+        results.append((shown, status))
+    print("\nsummary: " + ", ".join(f"{n} {r}" for n, r in results))
+    _prov.write_run_manifests(prov_roots, prov_before, "vem", ",".join(cli_name(n) for n, _p in todo))
+    if not any(present for _n, present in todo):
+        print("NOT VERIFIED: no step ran (the configuration has none of the step sections), so nothing was checked")
+        return 1
+    return 1 if any(r in ("FAILED", "NOT VERIFIED") for _n, r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

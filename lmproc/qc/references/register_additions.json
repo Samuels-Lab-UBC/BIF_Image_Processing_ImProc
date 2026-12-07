@@ -1,0 +1,536 @@
+{
+ "credit": "Reilly Perovich, ORCID 0009-0002-2767-9060 (https://orcid.org/0009-0002-2767-9060)",
+ "generated": "2026-11-29T23:49:07+00:00",
+ "generator": "python -m lmproc.qc references",
+ "scope": "lmproc.qc - reference lifetimes and spectra",
+ "integration": "Written to --out only. To be merged into a citation and software register by the user.",
+ "bibtex_source": "Crossref REST API transform endpoint only (no DataCite DOI occurred in this set)",
+ "citations": [
+  {
+   "doi": "10.1038/s41592-023-02085-6",
+   "bibkey": "Ando_2023",
+   "first_author": "Ando",
+   "year": "2024",
+   "title": "StayGold variants for molecular fusion and membrane-targeting applications",
+   "container": "Nature Methods",
+   "purpose": "mStayGold / mStayGold2 fluorescence lifetime in HeLa cells; absorbance and emission maxima of StayGold variants, EGFP and mNeonGreen measured side by side",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv",
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "full text by DOI via Unpaywall -> publisher PDF (nature.com)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1038/s41592-025-02962-2",
+   "bibkey": "Ding_2025",
+   "first_author": "Ding",
+   "year": "2026",
+   "title": "A highly photostable monomeric red fluorescent protein for dual-color 3D STED and time-lapse 3D SIM imaging",
+   "container": "Nature Methods",
+   "purpose": "mScarlet3-S2 excitation / emission maxima and quantum yield (Table 1); mScarlet3 maxima measured in the same table; statement that no fluorescence lifetime is reported",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv",
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access); the Research Square preprint was also retrieved and is not used",
+   "retrieval_route": "direct download of the open-access publisher PDF (www.nature.com)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1038/s41592-023-01809-y",
+   "bibkey": "Gadella_2023",
+   "first_author": "Gadella",
+   "year": "2023",
+   "title": "mScarlet3: a brilliant and fast-maturing red fluorescent protein",
+   "container": "Nature Methods",
+   "purpose": "mScarlet3 (parent of mScarlet3-S2) fluorescence lifetime, mono-exponential decay, measurement conditions",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "author accepted manuscript (HAL); abstract value also confirmed on the publisher landing page",
+   "retrieval_route": "direct download of the author-deposited copy hal.science/hal-04162894 (open-access location listed by OpenAlex)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1038/nmeth.2413",
+   "bibkey": "Shaner_2013",
+   "first_author": "Shaner",
+   "year": "2013",
+   "title": "A bright monomeric green fluorescent protein derived from Branchiostoma lanceolatum",
+   "container": "Nature Methods",
+   "purpose": "mNeonGreen excitation / emission maxima; two-component decay statement; EYFP and mEGFP maxima as compiled in its Table 1",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv",
+    "reference_spectra.csv"
+   ],
+   "version_read": "author manuscript (PMC / repository copy)",
+   "retrieval_route": "full text by DOI via Unpaywall -> institutional repository PDF",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1002/pld3.189",
+   "bibkey": "Denay_2019",
+   "first_author": "Denay",
+   "year": "2019",
+   "title": "Over the rainbow: A practical guide for fluorescent protein selection in plant FRET experiments",
+   "container": "Plant Direct",
+   "purpose": "IN PLANTA (leaf cells) donor lifetimes of eGFP, mNeonGreen and Venus with the number of exponentials fitted",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "PubMed Central full text",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1371/journal.pone.0219886",
+   "bibkey": "McCullock_2020",
+   "first_author": "McCullock",
+   "year": "2020",
+   "title": "Comparing the performance of mScarlet-I, mRuby3, and mCherry as FRET acceptors for mNeonGreen",
+   "container": "PLOS ONE",
+   "purpose": "mNeonGreen lifetime under two-photon (950 nm) excitation, TCSPC, single-exponential fit",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1021/acs.jpcb.2c04627",
+   "bibkey": "Heesink_2022",
+   "first_author": "Heesink",
+   "year": "2022",
+   "title": "Quantification of Dark Protein Populations in Fluorescent Proteins by Two-Color Coincidence Detection and Nanophotonic Manipulation",
+   "container": "The Journal of Physical Chemistry B",
+   "purpose": "EGFP and SYFP2 lifetimes of purified protein, single-exponential fits",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1002/2211-5463.13782",
+   "bibkey": "Melle_2024",
+   "first_author": "Melle",
+   "year": "2024",
+   "title": "FLIM‐FRET ‐based analysis of S100A11 /annexin interactions in living cells",
+   "container": "FEBS Open Bio",
+   "purpose": "EGFP lifetime in living U2OS cells (second in-cellulo value)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1038/ncomms1738",
+   "bibkey": "Goedhart_2012",
+   "first_author": "Goedhart",
+   "year": "2012",
+   "title": "Structure-guided evolution of cyan fluorescent proteins towards a quantum yield of 93%",
+   "container": "Nature Communications",
+   "purpose": "ECFP phase and modulation lifetimes (Table 1, values carried over from the authors' earlier report)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "full text by DOI via Unpaywall -> publisher PDF (nature.com)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1371/journal.pone.0049149",
+   "bibkey": "Fredj_2012",
+   "first_author": "Fredj",
+   "year": "2012",
+   "title": "The Single T65S Mutation Generates Brighter Cyan Fluorescent Proteins with Increased Photostability and pH Insensitivity",
+   "container": "PLoS ONE",
+   "purpose": "ECFP average lifetime of purified protein (TCSPC, pH 7.4), multi-exponential decay, absorption and emission maxima",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv",
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "full text by DOI via Unpaywall -> publisher PDF (PLOS)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1371/journal.pone.0042634",
+   "bibkey": "Ang_nieux_2012",
+   "first_author": "Angénieux",
+   "year": "2012",
+   "title": "Lysosomal-Associated Transmembrane Protein 5 (LAPTM5) Is a Molecular Partner of CD1e",
+   "container": "PLoS ONE",
+   "purpose": "EYFP (fusion) lifetime in living cells, frequency-domain FLIM",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1091/mbc.e23-11-0442",
+   "bibkey": "Huang_2024",
+   "first_author": "Huang",
+   "year": "2024",
+   "title": "Detecting protein−protein interaction during liquid−liquid phase separation using fluorogenic protein sensors",
+   "container": "Molecular Biology of the Cell",
+   "purpose": "eYFP (fusion) lifetime in living cells; shows compartment dependence (nucleus vs nucleolus)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1021/acs.jpclett.5c00262",
+   "bibkey": "Ji_2025",
+   "first_author": "Ji",
+   "year": "2025",
+   "title": "Probing the Formation and Liquid-to-Solid Transition of FUS Condensates via the Lifetimes of Fluorescent Proteins",
+   "container": "The Journal of Physical Chemistry Letters",
+   "purpose": "mCherry lifetime in living HEK293T cells (fusion protein, before light-induced clustering)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1529/biophysj.107.123596",
+   "bibkey": "Hendrix_2008",
+   "first_author": "Hendrix",
+   "year": "2008",
+   "title": "Dark States in Monomeric Red Fluorescent Proteins Studied by Fluorescence Correlation and Single Molecule Spectroscopy",
+   "container": "Biophysical Journal",
+   "purpose": "mCherry decay is multi-exponential (abstract statement)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "abstract",
+   "retrieval_route": "PubMed Central (abstract only; full text is a scanned PDF that could not be retrieved)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.3389/fbioe.2025.1613582",
+   "bibkey": "Hoffmann_2025",
+   "first_author": "Hoffmann",
+   "year": "2025",
+   "title": "Different mCherry isoforms show distinct photophysical properties in FRET tandem constructs",
+   "container": "Frontiers in Bioengineering and Biotechnology",
+   "purpose": "mCherry absorption, excitation and emission maxima (measured)",
+   "used_in": [
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1038/nmeth.1596",
+   "bibkey": "Drobizhev_2011",
+   "first_author": "Drobizhev",
+   "year": "2011",
+   "title": "Two-photon absorption properties of fluorescent proteins",
+   "container": "Nature Methods",
+   "purpose": "two-photon absorption maxima of ECFP, EGFP, Citrine and mCherry",
+   "used_in": [
+    "reference_spectra.csv"
+   ],
+   "version_read": "author manuscript (PMC)",
+   "retrieval_route": "PubMed Central full text",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1021/acs.jpclett.7b00960",
+   "bibkey": "Molina_2017",
+   "first_author": "Molina",
+   "year": "2017",
+   "title": "Blue-Shifted Green Fluorescent Protein Homologues Are Brighter than Enhanced Green Fluorescent Protein under Two-Photon Excitation",
+   "container": "The Journal of Physical Chemistry Letters",
+   "purpose": "one- and two-photon maxima of EGFP and mNeonGreen measured side by side",
+   "used_in": [
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access via PMC)",
+   "retrieval_route": "PubMed Central full text",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1007/s10895-014-1368-1",
+   "bibkey": "Kristoffersen_2014",
+   "first_author": "Kristoffersen",
+   "year": "2014",
+   "title": "Testing Fluorescence Lifetime Standards using Two-Photon Excitation and Time-Domain Instrumentation: Rhodamine B, Coumarin 6 and Lucifer Yellow",
+   "container": "Journal of Fluorescence",
+   "purpose": "rhodamine B lifetimes in water, ethanol and methanol under two-photon excitation (substitute for the uncharacterised hexyl ester); absorption / emission maxima",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv",
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "full text by DOI via Unpaywall -> publisher PDF (Springer)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1021/ac062160k",
+   "bibkey": "Boens_2007",
+   "first_author": "Boens",
+   "year": "2007",
+   "title": "Fluorescence Lifetime Standards for Time and Frequency Domain Fluorescence Spectroscopy",
+   "container": "Analytical Chemistry",
+   "purpose": "rhodamine B is a single-exponential lifetime standard (abstract statement; the tabulated values were not retrievable)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "abstract",
+   "retrieval_route": "PubMed Central (abstract only; tables not retrievable)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.3390/pharmaceutics15092272",
+   "bibkey": "Darvin_2023",
+   "first_author": "Darvin",
+   "year": "2023",
+   "title": "Optical Methods for Non-Invasive Determination of Skin Penetration: Current Trends, Advances, Possibilities, Prospects, and Translation into In Vivo Human Studies",
+   "container": "Pharmaceutics",
+   "purpose": "only retrieved statement of an emission maximum for rhodamine B hexyl ester (two-photon excitation); secondary source",
+   "used_in": [
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access); REVIEW used as pointer",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1083/jcb.128.5.779",
+   "bibkey": "Vida_1995",
+   "first_author": "Vida",
+   "year": "1995",
+   "title": "A new vital stain for visualizing vacuolar membrane dynamics and endocytosis in yeast.",
+   "container": "The Journal of cell biology",
+   "purpose": "FM4-64 fluorimetry wavelengths (excitation 515 nm, emission 640 nm) for membrane-bound dye in yeast",
+   "used_in": [
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (PMC scan with OCR text)",
+   "retrieval_route": "PubMed Central full text (OCR)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1007/s11120-009-9431-5",
+   "bibkey": "Broess_2009",
+   "first_author": "Broess",
+   "year": "2009",
+   "title": "Applying two-photon excitation fluorescence lifetime imaging microscopy to study photosynthesis in plant leaves",
+   "container": "Photosynthesis Research",
+   "purpose": "chlorophyll a lifetime in chloroplasts of intact leaves under two-photon excitation, open and closed photosystem II",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "full text by DOI via Unpaywall -> publisher PDF (Springer)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.3390/molecules25102393",
+   "bibkey": "Donaldson_2020",
+   "first_author": "Donaldson",
+   "year": "2020",
+   "title": "Autofluorescence in Plants",
+   "container": "Molecules",
+   "purpose": "chlorophyll emission maxima; lignin excitation lines and lifetime order of magnitude; short-lifetime cell-wall phenolics; lifetime of secretory-cavity metabolites (citing Heskes 2012)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv",
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access); REVIEW",
+   "retrieval_route": "PubMed Central full text",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1111/jmi.12059",
+   "bibkey": "DONALDSON_2013",
+   "first_author": "DONALDSON",
+   "year": "2013",
+   "title": "Fluorescence lifetime imaging of lignin autofluorescence in normal and compression wood",
+   "container": "Journal of Microscopy",
+   "purpose": "lignin autofluorescence mean lifetime in lignified wood (TCSPC FLIM), three-exponential decay",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "abstract",
+   "retrieval_route": "Crossref REST API abstract (full text behind paywall; not retrieved)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1186/1754-6834-6-43",
+   "bibkey": "Coletta_2013",
+   "first_author": "Coletta",
+   "year": "2013",
+   "title": "Mapping the lignin distribution in pretreated sugarcane bagasse by confocal and fluorescence lifetime imaging microscopy",
+   "container": "Biotechnology for Biofuels",
+   "purpose": "lignin decay components in untreated bagasse and their dependence on lignin packing (disagrees with the wood values)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "Europe PMC REST fullTextXML (open access)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.3390/plants7010010",
+   "bibkey": "Donaldson_2018",
+   "first_author": "Donaldson",
+   "year": "2018",
+   "title": "Imaging and Spectroscopy of Natural Fluorophores in Pine Needles",
+   "container": "Plants",
+   "purpose": "chlorophyll emission peak in tissue sections",
+   "used_in": [
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "PubMed Central full text",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1111/j.1365-2818.2011.03593.x",
+   "bibkey": "HESKES_2012",
+   "first_author": "HESKES",
+   "year": "2012",
+   "title": "Multiphoton fluorescence lifetime imaging shows spatial segregation of secondary metabolites in Eucalyptus secretory cavities",
+   "container": "Journal of Microscopy",
+   "purpose": "multiphoton FLIM of intact plant secretory cavities (abstract confirms the system; the lifetime value is quoted from the Donaldson 2020 review)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "abstract",
+   "retrieval_route": "Crossref REST API abstract (full text behind paywall; not retrieved)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1111/tpj.13297",
+   "bibkey": "Chanoca_2016",
+   "first_author": "Chanoca",
+   "year": "2016",
+   "title": "Using fluorescence lifetime microscopy to study the subcellular localization of anthocyanins",
+   "container": "The Plant Journal",
+   "purpose": "flavonoid (anthocyanin) autofluorescence lifetime is compartment- and pH-dependent (qualitative; no numeric value retrievable)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "abstract",
+   "retrieval_route": "Crossref REST API abstract (full text behind paywall; not retrieved)",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.3390/molecules20035024",
+   "bibkey": "Talamond_2015",
+   "first_author": "Talamond",
+   "year": "2015",
+   "title": "Secondary Metabolite Localization by Autofluorescence in Living Plant Cells",
+   "container": "Molecules",
+   "purpose": "emission peaks of phenolic secondary metabolites (chlorogenic acid, mangiferin) under multiphoton excitation in living cells",
+   "used_in": [
+    "reference_spectra.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "PubMed Central full text",
+   "crossref_verified": true
+  },
+  {
+   "doi": "10.1371/journal.pone.0152484",
+   "bibkey": "Kodama_2016",
+   "first_author": "Kodama",
+   "year": "2016",
+   "title": "Time Gating of Chloroplast Autofluorescence Allows Clearer Fluorescence Imaging In Planta",
+   "container": "PLOS ONE",
+   "purpose": "in planta: chloroplast autofluorescence in the green-yellow window is removed by a 0.3 ns time gate (supports a sub-nanosecond decay; not a lifetime measurement)",
+   "used_in": [
+    "reference_lifetimes.csv / autofluorescence_lifetimes.csv"
+   ],
+   "version_read": "published version of record (open access)",
+   "retrieval_route": "full text by DOI via Unpaywall -> publisher PDF (PLOS)",
+   "crossref_verified": true
+  }
+ ],
+ "consulted_without_usable_value": [],
+ "software_environment": "conda environment 'lmproc'",
+ "software": [
+  {
+   "package": "python",
+   "version": "3.11.18",
+   "used_by_this_step": true,
+   "purpose": "interpreter of the lmproc environment"
+  },
+  {
+   "package": "requests",
+   "version": "2.34.2",
+   "used_by_this_step": true,
+   "purpose": "HTTP client for Crossref / Europe PMC calls of this script"
+  },
+  {
+   "package": "pypdf",
+   "version": "7.1.0",
+   "used_by_this_step": true,
+   "purpose": "text extraction from the retrieved article PDFs (session step; versions recorded here)"
+  },
+  {
+   "package": "numpy",
+   "version": "2.4.6",
+   "used_by_this_step": false,
+   "purpose": "array maths of the lmproc treatment-QC modules"
+  },
+  {
+   "package": "pandas",
+   "version": "3.1.0",
+   "used_by_this_step": false,
+   "purpose": "tables of the lmproc treatment-QC modules"
+  },
+  {
+   "package": "scipy",
+   "version": "1.17.1",
+   "used_by_this_step": false,
+   "purpose": "decay fitting / statistics of the lmproc treatment-QC modules"
+  },
+  {
+   "package": "tifffile",
+   "version": "2026.3.3",
+   "used_by_this_step": false,
+   "purpose": "OME-TIFF pixel reader of lmproc"
+  },
+  {
+   "package": "scikit-image",
+   "version": "0.26.0",
+   "used_by_this_step": false,
+   "purpose": "segmentation / masks of lmproc"
+  },
+  {
+   "package": "phasorpy",
+   "version": "0.7",
+   "used_by_this_step": false,
+   "purpose": "phasor FLIM analysis of lmproc"
+  },
+  {
+   "package": "liffile",
+   "version": "2026.2.16",
+   "used_by_this_step": false,
+   "purpose": "Leica LIF reader of lmproc"
+  },
+  {
+   "package": "matplotlib",
+   "version": "3.11.2",
+   "used_by_this_step": false,
+   "purpose": "figures of lmproc"
+  }
+ ]
+}

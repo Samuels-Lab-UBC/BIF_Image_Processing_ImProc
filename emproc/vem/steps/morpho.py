@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.vem.steps.morpho -- volumes, surface areas and object counts of a segmentation stored in a
+Dragonfly session, computed with open-source code, and a record of what could be compared with
+numbers that come from Dragonfly.
+
+Purpose
+    For the segmentation named in the configuration
+      * every label of one multi-ROI (morpho.multiroi_title),
+      * the class-level ROIs (morpho.class_roi_titles),
+      * the per-object ROIs (titles starting with one of morpho.object_roi_prefixes)
+    compute: voxel count; volume (um^3) = voxels x voxel volume; surface area (um^2) by marching
+    cubes at level 0.5 with the true voxel spacing; number of connected objects; and, for
+    multi-ROI labels and class-level ROIs with at most morpho.max_objects objects, the same per
+    object. Per-object ROIs get the class total only.
+
+Conventions (they change the numbers, so they are fixed here and written to the table)
+    spacing       from the object's XML orientationBox
+    surface       closed surface: the mask is padded with one layer of background, so faces on
+                  the border of the imaged box count as surface. Whether Dragonfly does the same
+                  is NOT KNOWN.
+    objects       26-connectivity (voxels touching by face, edge or corner are one object)
+    area method   skimage.measure.marching_cubes (Lewiner) + mesh_surface_area, in z slabs that
+                  overlap by one slice so that every cell is counted exactly once (the unit
+                  tests check that the slab size changes the result by less than 1e-6 relative).
+    AREA BIAS     marching cubes on a binary mask overestimates smooth surfaces: the unit tests
+                  measure +8 % on a digitised sphere of radius 20 voxels, while its voxel
+                  volume is within 1 % of the analytic value. Areas are therefore comparable
+                  between objects measured the same way, not with areas from a different
+                  estimator. Measure the bias at your own voxel size before quoting an area.
+
+Comparison table (morphometrics_comparison.csv)
+    made      * decoded voxels of the multi-ROI vs the XML attribute TotalLabelSize (Dragonfly's
+                own count)
+              * number of multi-ROIs carrying stored per-label measurements (LabelScalars slots)
+              * if morpho.compare_session is given: each label named in
+                morpho.compare_roi_to_label vs the ROI of that title stored in the other
+                session (another file, another encoding): voxel-for-voxel identity
+    NOT made  measurement tables exported from Dragonfly and mesh files are not read here (for
+              a mesh see the step `mesh`); nothing is recomputed from stored derived ROIs.
+    failures  the step returns 1 (FAILED), after both tables are written, when a row has
+              agree == False: a voxel set differs from the ROI in compare_session, a title in
+              morpho.class_roi_titles is not found exactly once in the session (that class is
+              not measured; its row names the count), or decoded voxels differ from
+              TotalLabelSize (the reader already refuses that case with a ValueError, so the step
+              fails before the row is written);
+              and when morpho.compare_session is given but the file does not exist
+              (agree == "NOT COMPARED", note "compare_session not found"). Without
+              compare_session the "NOT COMPARED" row is informational and does not fail.
+
+Inputs (configuration)
+    session.path, session.tag       the session file (or --session / --tag)
+    morpho.multiroi_title           exact title of the multi-ROI to measure (must be unique)
+    morpho.class_roi_titles         list of exact ROI titles measured as classes (may be empty)
+    morpho.object_roi_prefixes      list of title prefixes of per-object ROIs (may be empty)
+    morpho.max_objects              per-object rows only for classes with at most this many objects
+    morpho.compare_session          optional; another session holding one ROI per class
+    morpho.compare_roi_to_label     optional mapping: ROI title in compare_session -> label
+                                    name in the multi-ROI
+Outputs (<work_dir>/morpho/)
+    morphometrics.csv               source ("multi-ROI: <title>", "class ROI" or "object ROI"),
+                                    class_name, label, object_id ("class total" or 1..n), voxels,
+                                    volume_um3, surface_area_um2, n_objects, z_first, z_last,
+                                    connectivity, surface_convention
+    morphometrics_comparison.csv    quantity, this_code, dragonfly, dragonfly_source, agree, note
+How to run
+    python -m emproc.vem --config <yaml> --steps morpho
+Runtime: dominated by connected-component labelling and marching cubes; scales with the number
+    of labelled voxels per class and the number of objects. Memory: the dense label volume
+    (1 byte per voxel) plus about 3 bytes per voxel while it is painted, plus the label image of
+    the largest class (4 bytes per voxel of its bounding box).
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from emproc.vem import caifz
+
+CONNECTIVITY_26 = np.ones((3, 3, 3), dtype=bool)
+SLAB = 32
+TABLE_COLUMNS = ["source", "class_name", "label", "object_id", "voxels", "volume_um3", "surface_area_um2",
+                 "n_objects", "z_first", "z_last"]
+
+
+def bounding_box(mask: np.ndarray):
+    """Slices of the smallest box containing the mask, or None if the mask is empty."""
+    out = []
+    for axes in ((1, 2), (0, 2), (0, 1)):
+        hit = np.nonzero(mask.any(axis=axes))[0]
+        if hit.size == 0:
+            return None
+        out.append(slice(int(hit[0]), int(hit[-1]) + 1))
+    return tuple(out)
+
+
+def surface_area_um2(mask: np.ndarray, spacing_um: tuple[float, float, float], slab: int = SLAB) -> float:
+    """Closed-surface area of a boolean (z, y, x) mask by marching cubes at level 0.5."""
+    from skimage.measure import marching_cubes, mesh_surface_area
+
+    pad = np.pad(mask, 1)
+    area = 0.0
+    for z0 in range(0, pad.shape[0] - 1, slab):
+        sub = pad[z0:z0 + slab + 1]                 # overlap of one slice: each cell belongs to one slab
+        if sub.shape[0] < 2 or not sub.any() or sub.all():
+            continue
+        verts, faces, _n, _v = marching_cubes(sub.astype(np.float32), level=0.5, spacing=spacing_um)
+        area += float(mesh_surface_area(verts, faces))
+    return area
+
+
+def measure(mask: np.ndarray, spacing_um, max_objects: int, base: dict) -> list[dict]:
+    """Rows for one class: a 'class total' row and, if few enough, one row per connected object."""
+    from scipy import ndimage as ndi
+
+    voxel_um3 = float(np.prod(spacing_um))
+    box = bounding_box(mask)
+    if box is None:
+        return [dict(base, object_id="class total", voxels=0, volume_um3=0.0, surface_area_um2=0.0, n_objects=0)]
+    crop = mask[box]
+    labels, n = ndi.label(crop, structure=CONNECTIVITY_26)
+    voxels = int(crop.sum())
+    rows = [dict(base, object_id="class total", voxels=voxels, volume_um3=voxels * voxel_um3,
+                 surface_area_um2=surface_area_um2(crop, spacing_um), n_objects=int(n),
+                 z_first=box[0].start, z_last=box[0].stop - 1)]
+    if 1 < n <= max_objects:
+        sizes = np.bincount(labels.ravel())
+        for k, sl in enumerate(ndi.find_objects(labels), start=1):
+            obj = labels[sl] == k
+            rows.append(dict(base, object_id=k, voxels=int(sizes[k]), volume_um3=int(sizes[k]) * voxel_um3,
+                             surface_area_um2=surface_area_um2(obj, spacing_um), n_objects=1,
+                             z_first=box[0].start + sl[0].start, z_last=box[0].start + sl[0].stop - 1))
+    return rows
+
+
+def run(cfg) -> int:
+    """Write morphometrics.csv and morphometrics_comparison.csv. Returns 1 on a failed comparison (see the
+    module header, "failures"), else 0."""
+    session, tag = cfg.session_path, cfg.session_tag
+    title = cfg.require("morpho", "multiroi_title")
+    max_objects = cfg.require("morpho", "max_objects")
+    out_dir = cfg.out_dir("morpho")
+
+    _idx, records, objs = caifz.load_session(session)
+    rows, comp = [], []
+
+    # ------------------------------------------------------------------ the multi-ROI
+    multis = [o for o in objs if o["cls"] == caifz.CLASS_MULTIROI]
+    final = [o for o in multis if o["title"] == title]
+    if len(final) != 1:
+        raise ValueError(f"expected exactly one multi-ROI titled {title!r} in the session, found {len(final)}")
+    o = final[0]
+    nx, ny, nz = o["geom"]["n"]
+    spacing_um = tuple(float(v) / 1000.0 for v in o["geom"]["spacing_nm"][::-1])        # (z, y, x) in micrometres
+    print(f"multi-ROI {o['title']!r}: grid {nx}x{ny}x{nz}, spacing (x,y,z) nm {[round(v, 5) for v in o['geom']['spacing_nm']]}")
+    b, e, lab = caifz.read_caifz_multiroi_runs(session, records, o)
+    names = caifz.read_caifz_label_names(session, records, o)
+    total_xml = int(o["obj"].attrib["TotalLabelSize"])
+    comp.append(dict(quantity=f"labelled voxels of multi-ROI '{o['title']}'", this_code=int((e - b + 1).sum()), dragonfly=total_xml,
+                     dragonfly_source=f"XML attribute TotalLabelSize ({tag} session)", agree=int((e - b + 1).sum()) == total_xml, note=""))
+    volume = caifz.runs_to_volume(b, e, lab, (nz, ny, nx))
+    for k in sorted(names):
+        t0 = time.time()
+        got = measure(volume == k, spacing_um, max_objects,
+                      dict(source=f"multi-ROI: {o['title']}", class_name=names[k], label=k))
+        rows += got
+        print(f"  label {k} {names[k]!r}: {got[0]['voxels']} voxels, {got[0]['volume_um3']:.4f} um3, "
+              f"{got[0]['surface_area_um2']:.3f} um2, {got[0]['n_objects']} objects ({time.time() - t0:.0f} s)")
+    del volume
+
+    # ------------------------------------------------------------------ class-level and per-object ROIs
+    rois = {}
+    for r in objs:
+        if r["cls"] == caifz.CLASS_ROI and not caifz.is_undo_buffer(r):
+            rois.setdefault(r["title"], []).append(r)
+    prefixes = tuple(cfg.require("morpho", "object_roi_prefixes"))
+    wanted = [(t, "class ROI") for t in cfg.require("morpho", "class_roi_titles")] + \
+             [(t, "object ROI") for t in sorted(rois, key=lambda t: t or "") if prefixes and (t or "").startswith(prefixes)]
+    for roi_title, kind in wanted:
+        hits = rois.get(roi_title, [])
+        if len(hits) != 1:
+            print(f"  ROI {roi_title!r}: {len(hits)} objects with this title, skipped")
+            if kind == "class ROI":           # a configured title: record it as a failed check, not only on the console
+                comp.append(dict(quantity=f"class ROI '{roi_title}' found exactly once", this_code=len(hits),
+                                 dragonfly="", dragonfly_source=f"XML of the {tag} session", agree=False,
+                                 note=f"{len(hits)} ROIs with this title in the session; not measured"))
+            continue
+        r = hits[0]
+        rb, re_ = caifz.read_caifz_roi_runs(session, records, r)
+        rx, ry, rz = r["geom"]["n"]
+        sp = tuple(float(v) / 1000.0 for v in r["geom"]["spacing_nm"][::-1])
+        got = measure(caifz.runs_to_volume(rb, re_, 1, (rz, ry, rx)).astype(bool), sp, max_objects if kind == "class ROI" else 0,
+                      dict(source=kind, class_name=roi_title, label=1))
+        rows += got
+        print(f"  {kind} {roi_title!r}: {got[0]['voxels']} voxels, {got[0]['volume_um3']:.4f} um3, "
+              f"{got[0]['surface_area_um2']:.3f} um2, {got[0]['n_objects']} objects")
+
+    # ------------------------------------------------------------------ comparisons
+    with_scalars = sum(int((m["obj"].find("LabelScalars").attrib.get("ScalarValuesSlotCount", "0")
+                            if m["obj"].find("LabelScalars") is not None else "0")) > 0 for m in multis)
+    comp.append(dict(quantity="multi-ROIs with stored per-label measurements (LabelScalars slots > 0)", this_code="n/a",
+                     dragonfly=f"{with_scalars} of {len(multis)}", dragonfly_source=f"XML of the {tag} session",
+                     agree="n/a", note="0 means the session stores no Dragonfly measurement values to compare with"))
+    other = cfg.get("morpho", "compare_session", "")
+    if other and Path(other).is_file():
+        _oidx, orec, oobjs = caifz.load_session(other)
+        by_name = {v: k for k, v in names.items()}
+        for roi_title, label_name in cfg.get("morpho", "compare_roi_to_label", {}).items():
+            hit = [q for q in oobjs if q["cls"] == caifz.CLASS_ROI and q["title"] == roi_title]
+            if len(hit) != 1 or label_name not in by_name:
+                comp.append(dict(quantity=f"class '{label_name}' vs ROI '{roi_title}'", this_code="", dragonfly="",
+                                 dragonfly_source=Path(other).name, agree="n/a", note="object or label not found"))
+                continue
+            qb, qe = caifz.merge_touching_runs(*caifz.read_caifz_roi_runs(other, orec, hit[0]))
+            k = by_name[label_name]
+            mb, me = caifz.merge_touching_runs(b[lab == k], e[lab == k])
+            same = qb.size == mb.size and bool(np.array_equal(qb, mb)) and bool(np.array_equal(qe, me))
+            comp.append(dict(quantity=f"voxel set of label '{label_name}' vs ROI '{roi_title}'", this_code=int((me - mb + 1).sum()),
+                             dragonfly=int((qe - qb + 1).sum()), dragonfly_source=f"ROI stored in {Path(other).name}", agree=same,
+                             note="voxel-for-voxel identity of the two run tables after merging touching runs"))
+    else:
+        comp.append(dict(quantity="multi-ROI labels vs class ROIs of another session", this_code="", dragonfly="",
+                         dragonfly_source=str(other), agree="NOT COMPARED",
+                         note="compare_session not given" if not other else "compare_session not found"))
+
+    table = pd.DataFrame(rows, columns=TABLE_COLUMNS)
+    table["connectivity"] = 26
+    table["surface_convention"] = "closed (mask padded with background)"
+    table.to_csv(out_dir / "morphometrics.csv", index=False)
+    pd.DataFrame(comp).to_csv(out_dir / "morphometrics_comparison.csv", index=False)
+    print(pd.DataFrame(comp)[["quantity", "this_code", "dragonfly", "agree"]].to_string(index=False))
+    print(f"wrote morphometrics.csv ({len(table)} rows) and morphometrics_comparison.csv in {out_dir}")
+    failed = [c["quantity"] for c in comp
+              if (isinstance(c["agree"], (bool, np.bool_)) and not c["agree"])
+              or (other and isinstance(c["agree"], str) and c["agree"] == "NOT COMPARED")]
+    if failed:
+        print(f"FAILED: {len(failed)} comparison(s) in morphometrics_comparison.csv did not pass: {failed}")
+        return 1
+    return 0

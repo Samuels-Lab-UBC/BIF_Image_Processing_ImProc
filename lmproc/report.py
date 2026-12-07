@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+lmproc.report - STEP 4. Tables that document exactly what happened.
+
+Written to <work_dir>/reports/:
+    conversion_log.csv        one row per series: status, verification, size, time
+    worked_up_images.csv      the final list of processed images (e.g. for a
+                              results appendix): folder, image, source, instrument,
+                              dimensions, channels, pixel size, date, files; only
+                              series whose conversion status is 'ok'
+    worked_up_images_not_ok.csv  the same columns for every other series to convert
+                              (FAILED_VERIFICATION, NOT_RUN, ...), never presented
+                              as processed images
+    channel_table.csv         every channel: vendor name, role, colour, rule, and
+                              `carries_fusion` (see below)
+    display_ranges.csv        every PNG x channel: lo, hi, saturated fraction
+    png_skipped.csv           requested PNG variants not made, and why
+    missing_pixel_data.csv    .vsi headers without .ets pixel data (+ copy used)
+    derived_not_reprocessed.csv  pre-exported/edited TIFFs and LAS X derived
+                              series (FLIM-analysis children, '* separated'),
+                              each with its parent acquisition (listed only)
+    duplicates.csv            content-identical copies (any root, e.g. backups)
+                              and identical-path copies on several roots, with
+                              the canonical copy that was used
+    folder_date_issues.csv    folder-name dates that match none of the images,
+                              and every undated series (status NODATE)
+    scale_bars.csv            every PNG with a scale bar: um, px, um/px used
+    scale_bar_missing.csv     every PNG WITHOUT a bar and the reason
+    sessions_status.csv       sessions.csv rows; unconfirmed ones = TODO
+    access_denied.csv         source folders that could not be read
+    metadata_corrections.csv  every OME field filled or corrected, per series
+    summary.json              counts, bytes, versions
+    METHODS_batch_conversion.md  methods paragraph generated from the above
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+
+import pandas as pd
+
+from . import naming as nm
+
+
+def _load_reports(series: pd.DataFrame) -> list[dict]:
+    out = []
+    for r in series[series.action == "convert"].itertuples():
+        meta_dir = os.path.join(os.path.dirname(os.path.dirname(r.out_tif)), "meta")
+        p = os.path.join(meta_dir, r.out_base + ".conversion.json")
+        if os.path.exists(nm.lp(p)):
+            with open(nm.lp(p), encoding="utf8") as fh:
+                d = json.load(fh)
+            d["_row"] = r._asdict()
+            out.append(d)
+        else:
+            out.append({"status": "NOT_RUN", "_row": r._asdict()})
+    return out
+
+
+def derived_table(files: pd.DataFrame, series: pd.DataFrame) -> pd.DataFrame:
+    """Listed-not-converted images: edited TIFFs (file level) and LAS X
+    derived series (series level, with their parent acquisition)."""
+    cols = ["kind", "path", "series", "name", "parent_acquisition", "parent_acquisition_date",
+            "rule", "size_xyzct", "bytes"]
+    rows = [dict(kind="derived_tif", path=r.path, bytes=r.bytes, rule="pre-exported/edited TIFF")
+            for r in files[files.file_class == "derived_tif"].itertuples()]
+    if not series.empty and "series_class" in series:
+        for r in series[series.series_class == "lasx_derived"].itertuples():
+            d = r.acq_local_date
+            rows.append(dict(kind="lasx_derived", path=r.path, series=r.series, name=r.name,
+                             parent_acquisition=r.parent_acquisition,
+                             parent_acquisition_date="" if d is None or d != d else str(d),
+                             rule=r.derived_rule, bytes="",
+                             size_xyzct=f"{r.size_x}x{r.size_y}x{r.size_z}x{r.size_c}x{r.size_t}"))
+    return pd.DataFrame(rows, columns=cols)
+
+
+def duplicates_table(files: pd.DataFrame) -> pd.DataFrame:
+    keep = ["path", "bytes", "payload_bytes", "canonical_copy", "content_sha256", "reason", "converted_copy"]
+    d = files[files.file_class == "duplicate"]
+    return d[[c for c in keep if c in d]]
+
+
+def folder_date_issues(series: pd.DataFrame) -> pd.DataFrame:
+    """(a) dated session folders whose date matches none of their images
+    (status FOLDER_DATE_MISMATCH); (b) every undated series that would have
+    been converted (status NODATE) - reported, never given an invented date."""
+    cols = ["status", "session_folder", "date_in_name", "acquisition_dates", "n_series", "path", "series",
+            "name", "date_source", "action"]
+    if series.empty:
+        return pd.DataFrame(columns=cols)
+    fdi = []
+    conv = series[series.action == "convert"]
+    for sess, g in conv.groupby("session"):
+        named = nm.dates_in_text(sess)
+        acq = sorted(set(g.acq_local_date.astype(str)))
+        if named and not set(map(str, named)) & set(acq):
+            fdi.append(dict(status="FOLDER_DATE_MISMATCH", session_folder=sess,
+                            date_in_name=";".join(map(str, named)),
+                            acquisition_dates=";".join(acq), n_series=len(g)))
+    if "date_status" in series:
+        und = series[(series.date_status == "NODATE") & ~series.action.astype(str).str.startswith("skip:")]
+        for r in und.itertuples():
+            fdi.append(dict(status="NODATE", session_folder=r.session,
+                            date_in_name=";".join(map(str, nm.dates_in_text(r.session))),
+                            acquisition_dates="", n_series=1, path=r.path, series=r.series, name=r.name,
+                            date_source=r.date_source, action=r.action))
+    return pd.DataFrame(fdi, columns=cols)
+
+
+def build_reports(cfg: dict, versions: dict, log=print) -> dict:
+    wd = cfg["work_dir"]
+    rd = os.path.join(wd, "reports")
+    os.makedirs(rd, exist_ok=True)
+    files = pd.read_csv(os.path.join(wd, "catalog_files.csv"))
+    series = pd.read_csv(os.path.join(wd, "catalog_series.csv"))
+    reps = _load_reports(series)
+
+    log_rows, wu, ch_rows, corr, csn = [], [], [], [], []
+    for d in reps:
+        r = d["_row"]
+        v = d.get("verification", {})
+        bfv = v.get("bioformats_readback", {}).get("checks", {})
+        log_rows.append(dict(
+            out_folder=r["out_folder"], image=r["out_base"], status=d["status"], source=r["path"],
+            series=r["series"], ome_tiff=d.get("output", ""), output_MB=round(d.get("output_bytes", 0) / 1e6, 2),
+            uncompressed_MB=round(d.get("uncompressed_bytes", 0) / 1e6, 2),
+            planes_identical_tifffile=str(v.get("checks", {}).get("planes_identical", "")),
+            planes_identical_bioformats=str(bfv.get("planes_identical", "")),
+            ome_xml_schema_valid=v.get("ome_xml_schema_valid"),
+            original_metadata_annotations=v.get("checks", {}).get("original_metadata_annotations"),
+            seconds=d.get("seconds", {}).get("total")))
+        chans = json.loads(r["channels"])
+        if isinstance(d.get("channels"), list) and len(d["channels"]) == len(chans):
+            chans = d["channels"]                 # as written at conversion (CSMIP names: lmproc/csmip.py)
+        if r.get("file_class") == "cs_projection":
+            nr = d.get("channel_name_inheritance") or {}
+            csn.append(dict(out_folder=r["out_folder"], image=r["out_base"], status=nr.get("status", "not-recorded"),
+                            names="; ".join(str(x) for x in nr.get("names") or []),
+                            parent=nr.get("parent", ""), parent_series=nr.get("parent_series"),
+                            parent_out_base=nr.get("parent_out_base", ""), reason=nr.get("reason", ""),
+                            min_equal_fraction=nr.get("min_equal_fraction"),
+                            equal_fraction_diag="; ".join(f"{row_[i]:.6f}" for i, row_ in enumerate(nr.get("equal_fraction") or [])
+                                                          if i < len(row_))))
+        cons = r.get("construct") or ""
+        cons = "" if cons != cons else str(cons)
+        # the colour that carries the fusion comes from the matched construct
+        # rule (dated window); older catalogues without the column -> green.
+        # Column carries_fusion: for images whose label is a PRIMARY label (prefix in
+        # config constructs.primary_label_prefixes, lmproc.constructs), 'yes (<first word
+        # of the label>)' for the FL channel of the rule's fp_channel colour, 'no fusion'
+        # for every other FL channel; empty otherwise.
+        fp = r.get("construct_fp_channel", "green")
+        fp = "green" if fp is None or fp != fp else str(fp)
+        prefixes = tuple((cfg.get("constructs") or {}).get("primary_label_prefixes") or ())
+        for c in chans:
+            is_primary = any(cons.startswith(p) for p in prefixes)
+            carries = ("yes (" + cons.split(" ")[0] + ")") if is_primary and fp and c.get("colour") == fp \
+                and c.get("role") == "FL" else ("no fusion" if is_primary and c.get("role") == "FL" else "")
+            ch_rows.append(dict(image=r["out_base"], out_folder=r["out_folder"], carries_fusion=carries,
+                                **{k: c.get(k) for k in ("index", "name", "role", "colour", "rule", "detector", "dye", "gating")}))
+        for k, val in (d.get("enriched") or {}).items():
+            corr.append(dict(image=r["out_base"], field=k, value=val))
+        px = r.get("physical_size_x_um")
+        enr = json.loads(r["enrich"]) if isinstance(r.get("enrich"), str) else {}
+        px = px if px == px and px else enr.get("physical_size_x_um")
+        pz = r.get("physical_size_z_um")
+        n_png = len(glob.glob(os.path.join(nm.lp(r["out_png_dir"]), glob.escape(r["out_base"]) + "__*.png")))
+        wu.append(dict(
+            out_folder=r["out_folder"], image=r["out_base"], file_class=r["file_class"],
+            acquisition_date=r["acq_local_date"], date_source=r["date_source"],
+            source_relpath=r["rel"], source_root=r["root"], source_series=r["series"],
+            instrument=_instrument(r), construct=r.get("construct", ""),
+            construct_window=r.get("construct_window", ""),
+            naming_status=r.get("naming_status", ""), size_xyzct=f'{r["size_x"]}x{r["size_y"]}x{r["size_z"]}x{r["size_c"]}x{r["size_t"]}',
+            dtype=r["pixel_type"], pixel_size_um=px, z_step_um=pz if pz == pz else "",
+            channels="; ".join(f'{c.get("name")} [{c.get("role")}{"/" + c["colour"] if c.get("colour") else ""}]' for c in chans),
+            ome_tiff=os.path.relpath(d.get("output", r["out_tif"]), cfg["output_root"]) if d.get("output") else "",
+            status=d["status"], n_png=n_png))
+    log_df = pd.DataFrame(log_rows)
+    wu_df = pd.DataFrame(wu).sort_values(["out_folder", "image"])
+    log_df.to_csv(os.path.join(rd, "conversion_log.csv"), index=False)
+    # processed images = verified conversions only; the other rows keep the same columns in a second table
+    wu_df[wu_df.status == "ok"].to_csv(os.path.join(rd, "worked_up_images.csv"), index=False)
+    wu_df[wu_df.status != "ok"].to_csv(os.path.join(rd, "worked_up_images_not_ok.csv"), index=False)
+    pd.DataFrame(ch_rows).to_csv(os.path.join(rd, "channel_table.csv"), index=False)
+    pd.DataFrame(corr).to_csv(os.path.join(rd, "metadata_corrections.csv"), index=False)
+    pd.DataFrame(csn, columns=["out_folder", "image", "status", "names", "parent", "parent_series", "parent_out_base",
+                               "reason", "min_equal_fraction", "equal_fraction_diag"]).to_csv(
+        os.path.join(rd, "csmip_channel_names.csv"), index=False)
+
+    # file-level lists
+    keep = ["path", "bytes", "payload_bytes", "reason", "converted_copy"]
+    files[files.file_class.isin(["header_only", "unreadable"])][["file_class"] + keep].to_csv(
+        os.path.join(rd, "missing_pixel_data.csv"), index=False)
+    derived_table(files, series).to_csv(os.path.join(rd, "derived_not_reprocessed.csv"), index=False)
+    duplicates_table(files).to_csv(os.path.join(rd, "duplicates.csv"), index=False)
+    fdi = folder_date_issues(series)
+    fdi.to_csv(os.path.join(rd, "folder_date_issues.csv"), index=False)
+
+    # sessions table with explicit TODO status for rows the owner has not confirmed
+    sess_path = os.path.join(cfg["config_dir"], "sessions.csv")
+    sess = pd.read_csv(sess_path, dtype=str).fillna("") if os.path.exists(sess_path) else pd.DataFrame()
+    if not sess.empty:
+        sess["status"] = ["CONFIRMED" if o.strip() else "TODO: organism not confirmed by owner"
+                          for o in sess.organism_confirmed]
+    sess.to_csv(os.path.join(rd, "sessions_status.csv"), index=False)
+    n_todo = int((sess.status != "CONFIRMED").sum()) if not sess.empty else 0
+
+    # PNG manifest pieces written by render step; catalogue lists
+    for name in ("display_ranges.csv", "png_skipped.csv", "scale_bars.csv", "scale_bar_missing.csv",
+                 "access_denied.csv", "excluded_paths.csv"):
+        src = os.path.join(wd, name)
+        if os.path.exists(src) and os.path.getsize(src) > 2:
+            pd.read_csv(src).to_csv(os.path.join(rd, name), index=False)
+        elif os.path.exists(src):
+            open(os.path.join(rd, name), "w").close()
+    def _rows(name):
+        fp = os.path.join(wd, name)
+        try:
+            return int(len(pd.read_csv(fp))) if os.path.exists(fp) and os.path.getsize(fp) > 2 else 0
+        except pd.errors.EmptyDataError:
+            return 0
+
+    fc = files.file_class.value_counts().to_dict()
+    scl = series.series_class.value_counts().to_dict() if "series_class" in series else {}
+    summary = {
+        "files_found": int(len(files)), "file_classes": {k: int(v) for k, v in fc.items()},
+        "series_classes": {k: int(v) for k, v in scl.items()},
+        "series_actions": {k: int(v) for k, v in series.action.value_counts().items()},
+        "series_nodate": int((fdi.status == "NODATE").sum()) if len(fdi) else 0,
+        "sessions_todo": n_todo,
+        "pngs_with_scale_bar": _rows("scale_bars.csv"),
+        "pngs_without_scale_bar": _rows("scale_bar_missing.csv"),
+        "folders_access_denied": _rows("access_denied.csv"),
+        "sources": cfg.get("sources"), "output_root": cfg.get("output_root"),
+        "series_converted_ok": int((log_df.status == "ok").sum()),
+        "series_failed": int((~log_df.status.isin(["ok", "NOT_RUN"])).sum()),
+        "series_not_run": int((log_df.status == "NOT_RUN").sum()),
+        "output_folders": sorted(wu_df.out_folder.unique().tolist()),
+        "ome_tiff_GB": round(log_df.output_MB.sum() / 1e3, 2),
+        "uncompressed_GB": round(log_df.uncompressed_MB.sum() / 1e3, 2),
+        "png_files": int(wu_df.n_png.sum()),
+        "csmip_channel_names": {k: int(v) for k, v in pd.Series([x["status"] for x in csn], dtype=object).value_counts().items()},
+        "versions": versions, "config": {k: cfg.get(k) for k in ("timezone", "tiff", "render", "constructs")},
+    }
+    with open(os.path.join(rd, "summary.json"), "w", encoding="utf8") as fh:
+        json.dump(summary, fh, indent=1, default=str)
+    with open(os.path.join(rd, "METHODS_batch_conversion.md"), "w", encoding="utf8") as fh:
+        fh.write(methods_text(summary, cfg))
+    log(f"reports -> {rd}")
+    return summary
+
+
+def _instrument(r) -> str:
+    if r["ext"] == ".lif":
+        return "Leica Stellaris 8 (LAS X .lif)"
+    if "BX_53" in r["rel"] or "bx53" in r["rel"].lower():
+        return "Olympus BX53 (cellSens .vsi)"
+    return "Evident SpinSR spinning disk (cellSens .vsi)"
+
+
+def methods_text(s: dict, cfg: dict) -> str:
+    v = s["versions"]
+    fc = s["file_classes"]
+    t, r = cfg["tiff"], cfg["render"]
+    from .scalebar import settings as _sbs
+    sb = _sbs(r)
+    sb_mant, sb_frac = "/".join(str(m) for m in sb["allowed_mantissas"]), float(sb["target_fraction"])
+    todo_line = (f"\nTODO: {s['sessions_todo']} session row(s) have organism/description NOT confirmed by "
+                 "the owner (sessions_status.csv); folder names using them are provisional.\n"
+                 if s.get("sessions_todo") else "")
+    n_fail, n_not_run = int(s.get("series_failed") or 0), int(s.get("series_not_run") or 0)
+    fail_line = (f"\nNOT VERIFIED: {n_fail} series failed verification and {n_not_run} series were not run "
+                 "(status per series in conversion_log.csv, rows in worked_up_images_not_ok.csv); they are not "
+                 f"among the {s['series_converted_ok']} verified OME-TIFFs.\n" if (n_fail or n_not_run) else "")
+    return f"""# Batch conversion of light-microscopy data (generated by lmproc)
+
+Raw light-microscopy files (Evident/Olympus cellSens `.vsi` with `.ets` pixel
+data from the SpinSR spinning-disk and BX53 microscopes; Leica LAS X `.lif`
+from the Stellaris 8) were converted to OME-TIFF with a scripted, version-
+controlled pipeline (ImProc `lmproc` {v.get('lmproc')}, git {v.get('git_commit')}).
+Files were read with Bio-Formats {v.get('bioformats')} (Linkert et al., 2010)
+through JPype {v.get('jpype')}; Leica channel descriptions were additionally
+read from the LIF XML with liffile {v.get('liffile')}. Each image series was
+written to one OME-TIFF (OME data model 2016-06) by tifffile {v.get('tifffile')}
+with lossless Deflate compression (zlib level {t.get('zlib_level', 6)}; imagecodecs
+{v.get('imagecodecs')}); pixel values, bit depth and dimensions were not
+altered. All vendor metadata parsed by Bio-Formats were embedded as OME
+OriginalMetadata annotations and also saved as JSON. OME fields left empty by
+the reader (channel names, display colours, pixel size, acquisition date) were
+filled from the vendor metadata, and cellSens emission wavelengths, which
+Bio-Formats assigned with a one-channel offset when a transmitted-light
+channel was present, were re-assigned to the fluorescence channels; every such
+change is listed per image. Losslessness was verified for every plane: the
+SHA-256 digest of each decoded source plane was compared with the digests of
+the same plane read back from the OME-TIFF by two independent readers
+(tifffile and Bio-Formats), and the OME-XML was validated against the OME
+schema; files failing any check were quarantined. Of {s['files_found']} files
+found, {fc.get('raw', 0)} raw and {fc.get('deconvolved', 0)} deconvolved
+containers yielded {s['series_converted_ok']} verified OME-TIFFs
+({s['uncompressed_GB']} GB uncompressed, {s['ome_tiff_GB']} GB on disk);
+{fc.get('header_only', 0)} `.vsi` headers lacked pixel data,
+{fc.get('duplicate', 0)} were duplicate copies and {fc.get('derived_tif', 0)}
+previously exported TIFFs were not reprocessed. Images were filed by
+acquisition date in local time ({cfg['timezone']}), organism and the
+experiment description taken from the original folder names.
+For display, PNG images (8-bit RGB; Pillow {v.get('pillow')}) were rendered from
+maximum-intensity projections over Z (and, for time series, also over T) with
+a linear display range per channel set to the {r['fl_percentiles'][0]}th-{r['fl_percentiles'][1]}th
+percentile for fluorescence and the {r['tl_percentiles'][0]}th-{r['tl_percentiles'][1]}th
+percentile for transmitted light; channel colours were assigned by fluorophore
+(GFP/mStayGold, green; mCherry/mScarlet/RFP, red; Cy5/far-red chlorophyll
+autofluorescence, magenta; DAPI, blue). Display ranges are recorded for every
+PNG. PNGs were used only for viewing and figure layout; all measurements are
+made on the OME-TIFFs. FLIM-derived Leica channels (TauContrast, mean arrival
+time) were preserved in the OME-TIFFs but excluded from intensity merges.
+Every PNG carries a burned-in scale bar whose length ({sb_mant} x 10^n um, the
+value closest to {sb_frac:.0%} of the image width) was computed from the OME
+physical pixel size (X) corrected for any display block-averaging; bar length
+in um and pixels is recorded per PNG ({s.get('pngs_with_scale_bar', 0)} PNGs).
+Images without a calibrated pixel size received no bar and are listed
+({s.get('pngs_without_scale_bar', 0)} PNGs). cellSens maximum-intensity
+projections exported by the acquisition software (`*_Maximum_Z.vsi`) were
+converted losslessly as separate, flagged images (`__CSMIP`) and rendered in
+greyscale only because their channel names are not stored. Channel names were
+inherited from the projected parent image only when channel count and order
+were proven: one verified parent series with the same channel count and XY
+size, and every projection channel pixel-identical (>= 99.9 % of pixels) to the
+maximum-intensity projection over Z of the parent channel with the same index,
+that index being the unique best match; the inheritance is recorded in the
+OME provenance annotation and in `csmip_channel_names.csv`
+({s.get('csmip_channel_names', {}).get('inherited', 0)} inherited,
+{s.get('csmip_channel_names', {}).get('not-inherited', 0)} not inherited with reason). LAS X analysis
+products stored inside `.lif` projects (FLIM-analysis child images and
+'separated' images; {s.get('series_classes', {}).get('lasx_derived', 0)} series)
+were listed with their parent acquisition and not converted. Copies with
+identical content (SHA-256 of every pixel-bearing file) were converted once.
+{fail_line}{todo_line}"""

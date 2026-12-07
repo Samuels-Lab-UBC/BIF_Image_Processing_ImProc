@@ -1,0 +1,148 @@
+# Dragonfly session container (`.ORSSession`, `.ORSObject`): what is understood
+
+This describes the binary container that Dragonfly writes when a session or an object is saved, as far as vEmProc (`emproc.vem`) reads it.
+It was worked out from files, with open-source code only; no vendor documentation was used. Every statement is tagged:
+
+- **VERIFIED**: confirmed by a check that the reader performs or by a stated experiment,
+- **ASSUMED**: used by the reader but not independently confirmed,
+- **UNKNOWN**: not understood.
+
+Code: `emproc/vem/caifz.py`. Command-line check: `python -m emproc.vem --steps session-read`.
+Scope of validation: sessions written by three application builds (format numbers `1619`, `1627`, `2063`) decode and pass
+every hard check listed below. The details of that validation belong to the data they were made on and are not kept here.
+
+**Compared with Dragonfly.** On one real session (container format 1619, Dragonfly 2027.1) every stored object
+exported with `macros/emproc/dragonfly_export_session.py` was voxel-identical to this reader's decoding (step
+`export-compare`, 119 of 119 objects), so the orientation conventions (direction of z, flips) agree for that version.
+Other Dragonfly versions, and objects whose intensity slope and offset differ from 1 and 0, have not been compared.
+
+## 1. File layout
+
+| Bytes | Content | Status |
+|---|---|---|
+| 0-7 | ASCII `CAIFZ` followed by three NUL bytes | VERIFIED |
+| 8-11 | four ASCII digits: the build number of the writing application | VERIFIED for `1619`, `1627`, `2063` |
+| 12-19 | little-endian uint64: length of the XML block | VERIFIED |
+| 20 ... | XML object index, then NUL padding up to the stored length | VERIFIED |
+| after the XML | binary records, back to back, to the last byte of the file | VERIFIED |
+
+A different container exists (first four bytes `ORSZ`). It is **not** read by vEmProc; its layout is UNKNOWN.
+
+The XML is not strictly well-formed: some element names contain `:`. The parser cuts the NUL padding and replaces `:`
+by `__` in element names.
+
+## 2. Records
+
+```
+record  = <uint64 LE total_raw_len>  segment*          (no segment if total_raw_len == 0)
+segment = <uint64 LE seg_len>  <seg_len bytes>
+```
+
+- The concatenated segment bytes of a record are one or more complete Zstandard frames (magic `28 B5 2F FD`). Every frame
+  declares its content size, and the content sizes of a record's frames sum to `total_raw_len`.
+- **A segment is not a frame.** A large buffer is written as one frame flushed in pieces of 131,591 bytes (the
+  output-buffer size of the streaming compressor); small buffers fit in one segment. Arrays of strings and some large
+  tables are written as several frames.
+- VERIFIED by the reader on every file it opens: walking the Zstandard block headers without decompressing must end
+  exactly at the last byte of the file, every frame must end at a segment end, and the number of records must equal the
+  sum of the `_dataRecordCount` attributes in the XML.
+
+Two simpler readings are **wrong** and are recorded so nobody repeats them: `record = raw length + compressed length +
+one frame` (holds only for small leading records), and `each length-prefixed piece is a whole frame` (fails at the first
+large buffer).
+
+## 3. Which record belongs to which XML element
+
+- The `RecordOffset` attributes in the XML can all be unset (2^64 - 1). Records are therefore located by walking them;
+  the reader never uses the stored offsets.
+- An element with `_dataRecordCount="n"` owns `n` consecutive records.
+- Records follow the order of the elements' **end tags**: the records of an element's children come before the element's own.
+  VERIFIED: for every array element the record length equals `size` x item size, and the content of the leading records
+  of a channel (key/value strings, a pickled class-name list, a pickled colour map) matches the child elements in
+  end-tag order, not start-tag order.
+- Strings are UTF-16 **big-endian**, NUL terminated. An array of strings is one frame per string:
+  `<uint64 LE index><UTF-16BE text>`.
+- Some entries are Python pickles. The reader never unpickles them (unpickling executes code).
+
+## 4. Voxel layout
+
+`linear index = x + nx * (y + ny * z)` (x fastest, z slowest); arrays are returned as `(z, y, x)`. Grid size
+`n = size / spacing`, spacing (in metres) and origin come from the element `orientationBox`.
+
+The step `session-read` tests this layout on every file with controls in which x and y are swapped: the correlation
+between neighbouring image rows, the grey-level contrast of a region against its surroundings, and the image variance
+explained by a label image must all be clearly higher for the assumed layout than for the swapped one.
+
+- ASSUMED: objects are axis-aligned and have a single time point. The reader ignores direction vectors and does not
+  place objects by their origin; rotated objects and time series are **not handled**.
+- A single-slice object carries its own z origin, from which its slice index in a larger grid follows.
+
+## 5. `CxvChannel` (image)
+
+- Own record = `nx*ny*nz` bytes, unsigned 8-bit, when `DataType` is 0. VERIFIED by record length.
+- UNKNOWN: any other `DataType` (the reader refuses it); the meaning of `DataDescription`.
+- The stored bytes are returned unchanged. The XML can carry an intensity slope and offset; whether Dragonfly applies
+  them when exporting has not been tested with a slope and offset other than 1 and 0.
+- The image stored in a session is whatever the user had loaded or derived (it can be a filtered or cropped copy), not
+  necessarily the raw acquisition.
+
+## 6. `CxvVolume_ROI` (single-label region)
+
+- Own record = flat array of little-endian uint32 pairs `(begin, end)`: runs of linear voxel indices, **inclusive** at
+  both ends, sorted, not overlapping.
+- Hard checks: length divisible by 8, `begin <= end`, begins strictly increasing, no overlap, inside the object's grid.
+- Runs may touch (`next begin == previous end + 1`), for example where a run was split at a slice boundary. Touching runs
+  are valid and must not be rejected.
+- The XML holds no voxel count for a region, so there is no stored number to compare with.
+
+## 7. `CxvLabeledMultiROI` (label image)
+
+Records in order: `UserInfo`; `TreeData` x 7; `Labels`; `BeginInt`; `EndInt`; `LabelIntervalsStart`; `LabelIntervals`;
+`DataTypesScalarValues`; `ScalarValues_0..6`; then eight per-slot range arrays.
+
+- The label image is a set of runs `(BeginInt, EndInt, Labels)`, uint32, inclusive linear voxel indices, kept in the
+  **node pool of a balanced search tree**. The XML names the seven `TreeData` records P, L, R, N, PR, C, FS:
+
+  | k | XML name | Meaning | Status |
+  |---|---|---|---|
+  | 0 | P | parent node | VERIFIED on live nodes of sample objects; not a hard check |
+  | 1 | L | left child (run begins earlier) | VERIFIED on a sample object; used to walk the tree |
+  | 2 | R | right child (run begins later) | VERIFIED on a sample object; used to walk the tree |
+  | 3 | N | next run in order | VERIFIED: hard check on every object |
+  | 4 | PR | previous run | VERIFIED on sample objects; not used |
+  | 5 | C | one byte per node ("colour") | UNKNOWN in detail; not used |
+  | 6 | FS | "free stack" of node slots | UNKNOWN in detail; not used |
+
+- **The pool contains freed nodes with stale values.** Reading `Labels/BeginInt/EndInt` as a flat table is wrong: it
+  double-counts voxels and does not reproduce the stored total.
+- Live nodes = nodes reachable through L/R from the `Root` attribute of the `TreeData` element. Node 0 is a header and is
+  never live. (`parent[0]` is **not** the root.)
+- Hard checks on every label image: `parent[Root] == 0`; nodes reached == XML `IntervalCount`; begin-sorted live nodes
+  follow N; live runs do not overlap; no live label is 0; runs inside the grid; **run lengths sum to the XML attribute
+  `TotalLabelSize`**.
+- Label numbers are 1..`LabelCount` (0 = unlabelled).
+- Label names: `ScalarValues_2`, one frame per label, `<uint64 LE label number><UTF-16BE name>`. ASSUMED that slot 2 is
+  the name slot (the XML does not name the slots): it is the only string-typed slot.
+- UNKNOWN / not decoded: `LabelIntervalsStart`, `LabelIntervals` (per-label lists; not needed to rebuild the label
+  image), the other scalar slots, `LabelScalars`.
+
+## 8. Other objects (not decoded)
+
+- Standalone arrays of doubles, integers, strings and booleans appear to be label-property tables. What Dragonfly uses
+  them for is UNKNOWN. No per-label measurement values were found in the files examined.
+- Large arrays of floats may be surface meshes. NOT EXAMINED.
+- Undo buffers: an object titled `undoROI<identifier of the edited object><class>` holds the state of that object before
+  its last edit. The step `traced` uses this to recover slices drawn by hand before an interpolation.
+- Objects can be flagged as not representable; they are still stored and are decoded like any other.
+
+## 9. Independent checks available
+
+| Check | Step | What it tests | What it does not test |
+|---|---|---|---|
+| Stored totals and tree structure | `session-read` | every run table against the XML | orientation |
+| Layout controls with swapped axes | `session-read` | x fastest, z slowest | flips |
+| Same content in two encodings | `session-read` on two sessions | label image against separately stored regions | anything outside the reader |
+| Surface mesh exported from Dragonfly | `mesh` | voxel count, voxel size, grid origin | orientation |
+| Export made inside Dragonfly | `export-compare` | everything, voxel for voxel | Dragonfly versions other than the one compared |
+
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060

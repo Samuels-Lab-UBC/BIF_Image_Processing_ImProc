@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Reilly J. Perovich
+"""
+emproc.sem.steps.convert -- write every catalogued micrograph losslessly as OME-TIFF and check it by reading it back.
+
+Purpose
+    For every micrograph of catalog/micrographs.csv with status ok: read the full stored frame from
+    the source (read-only), check that its pixel SHA-256 still equals the catalogued one (the
+    source has not changed), write tif/<id>.ome.tif (emproc.sem.ometiff: same dtype, no crop, no
+    rescale; PhysicalSizeX/Y in um from the vendor pixel size; all vendor keys of
+    catalog/metadata_long.csv as an OME MapAnnotation when convert.write_original_metadata is true;
+    the data bar as an OME ROI), read it back and compare the pixel SHA-256 and the physical size, and
+    check the OME-XML structure offline (emproc.sem.ometiff.check_structure).
+    A micrograph without a vendor pixel size is converted without PhysicalSize (calibration =
+    missing); that is reported, not guessed.
+Inputs
+    catalog/micrographs.csv, catalog/metadata_long.csv, the source files
+Outputs (<work_dir>/convert/)
+    tif/<id>.ome.tif, conversion.csv (one row per micrograph, status ok | failed), errors.csv
+Parameters
+    convert.compression (zlib | none), convert.write_original_metadata (true | false)
+Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
+"""
+from __future__ import annotations
+
+from emproc.sem import ometiff
+from emproc.sem.steps._common import Errors, need_table, read_frame, rel_to
+from emproc.sem.tables import file_sha256, num, pixel_sha256, write_csv
+
+COLUMNS = ["id", "source_file", "out_file", "rows", "cols", "dtype", "pixel_sha256_source",
+           "pixel_sha256_readback", "pixel_match", "physical_size_x_um", "readback_physical_size_x_um",
+           "readback_physical_size_y_um", "physical_match", "calibration", "n_vendor_keys", "n_map_entries",
+           "databar_roi", "xml_replaced_chars", "ome_structure", "out_sha256", "status", "message"]
+
+
+def map_pairs(meta_rows: list[dict]) -> list[tuple[str, str]]:
+    """MapAnnotation entries of one micrograph: Zeiss 'label = value', Hitachi 'value'; in file order."""
+    out = []
+    for m in sorted(meta_rows, key=lambda d: int(d["order"])):
+        value = f"{m['label']} = {m['value']}" if m["label"] else m["value"]
+        out.append((m["key"], value))
+    return out
+
+
+def run(cfg) -> int:
+    """Run the convert step (see module header)."""
+    micro = need_table(cfg, "catalog", "micrographs.csv")
+    meta = need_table(cfg, "catalog", "metadata_long.csv")
+    by_id: dict[str, list[dict]] = {}
+    for m in meta:
+        by_id.setdefault(m["id"], []).append(m)
+    out_dir = cfg.out_dir("convert")
+    tif_dir = out_dir / "tif"
+    tif_dir.mkdir(exist_ok=True)
+    errors = Errors("convert")
+    rows = []
+    write_meta = cfg.get("convert", "write_original_metadata")
+    for m in micro:
+        if m["status"] != "ok":
+            continue
+        rid = m["id"]
+        row = {"id": rid, "source_file": m["file"], "rows": m["rows"], "cols": m["cols"], "dtype": m["dtype"],
+               "pixel_sha256_source": m["pixel_sha256"], "status": "failed", "message": ""}
+        try:
+            frame = read_frame(m["file"])
+            if pixel_sha256(frame) != m["pixel_sha256"]:
+                raise ValueError("source pixels differ from the catalogued pixel SHA-256 (file changed since catalog)")
+            px_nm = num(m["pixel_size_x_nm"])
+            px_um = px_nm / 1000.0 if px_nm else None
+            first = int(m["databar_first_row"]) if m["databar_present"] == "true" else None
+            bar = (first, frame.shape[0] - first) if first is not None else None
+            pairs = map_pairs(by_id.get(rid, [])) if write_meta else None
+            out = tif_dir / f"{rid}.ome.tif"
+            w = ometiff.write(out, frame, name=rid, px_um=px_um, channel_name=m["detector"] or "SEM",
+                              pairs=pairs, databar=bar, compression=cfg.get("convert", "compression"),
+                              description=f"SEM micrograph {rid}; vendor {m['vendor']}; source file SHA-256 {m['sha256']}")
+            v = ometiff.verify(out, m["pixel_sha256"], px_um)
+            row.update(out_file=rel_to(out, cfg.work_dir), pixel_sha256_readback=v["pixel_sha256"],
+                       pixel_match=v["pixel_match"], physical_size_x_um=px_um,
+                       readback_physical_size_x_um=v["physical_size_x_um"],
+                       readback_physical_size_y_um=v["physical_size_y_um"], physical_match=v["physical_match"],
+                       calibration="vendor" if px_um else "missing", n_vendor_keys=len(by_id.get(rid, [])),
+                       n_map_entries=v["n_map_entries"], databar_roi=bar is not None,
+                       xml_replaced_chars=w["xml_replaced_chars"],
+                       ome_structure="ok" if not v["structure_problems"] else "; ".join(v["structure_problems"]),
+                       out_sha256=file_sha256(out))
+            problems = []
+            if not v["pixel_match"]:
+                problems.append("read-back pixel SHA-256 differs from the source")
+            if not v["physical_match"]:
+                problems.append("read-back physical pixel size differs")
+            if v["structure_problems"]:
+                problems.append("OME-XML structure: " + "; ".join(v["structure_problems"]))
+            if not v["is_ome"]:
+                problems.append("tifffile does not recognise the output as OME-TIFF")
+            if write_meta and v["n_map_entries"] != len(pairs):
+                problems.append("MapAnnotation entry count differs from the vendor key count")
+            if problems:
+                raise ValueError("; ".join(problems))
+            row["status"] = "ok"
+            if w["xml_replaced_chars"]:
+                row["message"] = f"{w['xml_replaced_chars']} XML-forbidden characters replaced by U+FFFD"
+        except Exception as err:
+            msg = f"{type(err).__name__}: {err}"
+            row["message"] = msg[:300]
+            errors.add(m["file"], msg, id_=rid)
+        rows.append(row)
+    write_csv(out_dir / "conversion.csv", sorted(rows, key=lambda d: d["id"]), COLUMNS)
+    errors.write(out_dir / "errors.csv")
+    print(f"convert: {sum(r['status'] == 'ok' for r in rows)} of {len(rows)} converted and verified")
+    return 1 if errors.failed else 0
