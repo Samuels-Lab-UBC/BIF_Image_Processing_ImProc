@@ -10,3 +10,7 @@ tests/improc/test_provenance.py	absolute path	3b7e67a0b7ec459baae39eab6f416e58a5
 # the example of a short folder on a Windows drive
 RUNNING.md	absolute path	476cd555b7a17b243c01936d912a86d80344fd2b8c112ae3432c91d454e3cfdd
 docs/INSTALL.md	absolute path	c21fb3a164dfcb0f0f45242e8fb3ebb761104fc26797a2c2a8572c48f3746696
+# example path in the site documents of this copy
+docs/UBC_RESOURCES.md	absolute path	2aaee72c0ea591de4007d89bdc8dc6d6f2e68d1e83750d717c2fd8ded240d36d
+docs/bif/BIF_QUICKSTART.md	absolute path	01212f848723805d9aca69e7522db559272d41683bbb9616f67c4939750bc49e
+docs/bif/BIF_QUICKSTART.md	absolute path	130ebc59808bfc38e938d4c71f88b933993e9e539610a39b371ed07a630cffab

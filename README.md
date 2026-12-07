@@ -6,6 +6,21 @@ images with scale bars calibrated from the file's own metadata, measures what ca
 assumptions, and writes tables and a generated methods paragraph that record exactly what was done. Every
 step is a named command; configuration lives outside the repository; sources are only ever read.
 
+## UBC Bioimaging Facility copy
+
+This repository is the copy of [ImProc](https://github.com/reillyperovich/ImProc) kept for the UBC Bioimaging
+Facility (BIF), frozen at ImProc v1.0.0 (tag `bif-v1.0.0`). The code, tests, configuration templates and
+environments are those of ImProc v1.0.0, unchanged; `git diff v1.0.0 bif-v1.0.0 --stat` lists the facility files
+only. Added here:
+
+- [docs/bif/BIF_QUICKSTART.md](docs/bif/BIF_QUICKSTART.md): which facility workstation to use for which arm, and the
+  first run on a shared machine;
+- [docs/UBC_RESOURCES.md](docs/UBC_RESOURCES.md): notes on the facility's instruments and on compute at UBC.
+
+ImProc is the work of Reilly J. Perovich and is licensed under the Apache License, Version 2.0; `LICENSE` and
+`NOTICE` are those of ImProc v1.0.0. Please cite ImProc as given under "How to cite" below. Improvements to the
+code are made upstream, in ImProc; this copy takes them with the next frozen release.
+
 ![ImProc overview: instruments and files, named steps of each arm, outputs](docs/figures/improc_overview.png)
 
 ## The three arms
