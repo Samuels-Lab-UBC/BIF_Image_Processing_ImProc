@@ -1,6 +1,6 @@
 # lmproc: light-microscopy arm
 
-Version 1.0.0. Lossless, verified conversion of light-microscopy vendor files to OME-TIFF, documented PNG renders
+Version 1.1.0. Lossless, verified conversion of light-microscopy vendor files to OME-TIFF, documented PNG renders
 with calibrated scale bars, per-micrograph intensity, spectral-metadata and FLIM analysis, run reports, and a
 second-level quality-control subpackage (`lmproc.qc`). Written for Evident cellSens `.vsi`/`.ets` files from the
 IXplore SpinSR and Leica LAS X `.lif` files from the Stellaris 8 DIVE, and usable for any format Bio-Formats
@@ -19,7 +19,7 @@ document what was done and what was not. Each task is a named step.
 | Step | What it does | Main output |
 |---|---|---|
 | `catalog` | Classifies every file; finds duplicates by content; reads dimensions, pixel sizes, channel roles and colours and acquisition dates from the vendor metadata; proposes output folder names for a person to confirm | `catalog_files.csv`, `catalog_series.csv`, `<config_dir>/sessions.csv`, duplicate, exclusion and date-issue tables |
-| `convert` | Writes each series as a zlib-compressed OME-TIFF with every vendor key; verifies every plane by SHA-256 with tifffile and Bio-Formats and the OME-XML against the schema | `tif/<base>.ome.tif`, `meta/<base>.conversion.json`, `meta/<base>.original_metadata.json`, `meta/<base>.proj.npz` |
+| `convert` | Writes each series as a zlib-compressed OME-TIFF with every vendor key; verifies every plane by SHA-256 with tifffile and Bio-Formats and the OME-XML against the schema; for `.lif`, decodes every source plane a second time with liffile, which must agree; for `.lif` and `.vsi`, compares the X and Y pixel size with the vendor value (`convert.on_pixel_size_mismatch`) | `tif/<base>.ome.tif`, `meta/<base>.conversion.json`, `meta/<base>.original_metadata.json`, `meta/<base>.proj.npz` |
 | `render` | Linear-range PNGs of the projections: merges and single channels, a calibrated scale bar on every PNG | `png/<base>__<variant>.png`, `display_ranges.csv`, `scale_bars.csv`, `scale_bar_missing.csv` |
 | `analyse` | Intensity statistics and figures, detection windows and coarse emission profile, FLIM (LAS X maps, decay-curve fits, phasor); then `combine`: one PDF per micrograph | `analysis/<base>__<kind>.{pdf,png,csv,json}`, `analysis_ALL/<base>__analysis_ALL.pdf`, `reports/analysis_index.csv` |
 | `report` | Tables of everything that was converted, skipped, corrected or duplicated, and a generated methods paragraph | `reports/conversion_log.csv`, `worked_up_images.csv`, `worked_up_images_not_ok.csv`, `channel_table.csv`, `metadata_corrections.csv`, `summary.json`, `METHODS_batch_conversion.md` |
@@ -27,7 +27,9 @@ document what was done and what was not. Each task is a named step.
 | Tool | What it does | Output |
 |---|---|---|
 | `python -m lmproc.tools.qa_full_run --config <pipeline.yaml>` | After a run: every series converted and analysed, every PNG and image panel with a scale bar, FLIM fit summary | `reports/qa_series_status.csv`, `qa_scale_bars.csv`, `flim_fit_summary.csv`, `qa_summary.json` |
+| `python -m lmproc verify --source <vendor file> --series <n> --ome-tiff <file> --out <folder>` | Checks an OME-TIFF that already exists, written by any converter, against one series of its vendor source with the comparison of `convert`; the file is only read | `<name>.verify.json`, `<name>.verify.csv` in `--out` |
 | `python -m lmproc.tools.crosscheck_lif --catalog <work_dir>/catalog_series.csv --out <csv>` | Decodes every plane of every `.lif` series to convert with Bio-Formats and with liffile and compares SHA-256 | the `--out` table |
+| `python -m lmproc.tools.pixel_size_agreement --catalog <work_dir>/catalog_series.csv --out <folder>` | Measures, per series of a catalogue, the relative difference of the Bio-Formats and the vendor pixel size (no Java); the printed summary names no file and no value | `pixel_size_agreement.csv`, `pixel_size_agreement_summary.json` in `--out` |
 
 `lmproc.qc` (`python -m lmproc.qc <step>`; `python -m lmproc.qc --list-steps`) checks a processed archive against
 reference images that the study names in three input tables ([INPUT_SCHEMA.md](../docs/lmproc/qc/INPUT_SCHEMA.md);
@@ -53,6 +55,9 @@ methods: [METHODS.md](../docs/lmproc/qc/METHODS.md); configuration template `con
 Full description, outputs and limits: [docs/lmproc/WORKFLOW.md](../docs/lmproc/WORKFLOW.md).
 Analysis methods: [docs/lmproc/ANALYSIS_METHODS.md](../docs/lmproc/ANALYSIS_METHODS.md),
 [docs/lmproc/FLIM_METHODS.md](../docs/lmproc/FLIM_METHODS.md).
+FLIM lifetimes fitted by `analyse` are screening estimates: the instrument response is modelled (fitted to the sample
+decay), not measured, and no reference dye is used. Every fit carries a quality flag (`ok`, or `poor` with the
+reasons); read each lifetime with it.
 Current state and roadmap: [docs/lmproc/HANDOVER.md](../docs/lmproc/HANDOVER.md).
 
 ## What it guarantees
@@ -60,7 +65,7 @@ Current state and roadmap: [docs/lmproc/HANDOVER.md](../docs/lmproc/HANDOVER.md)
 | Guarantee | How |
 |---|---|
 | Sources are read-only | source folders are only read; `output_root` is excluded from the scan; outputs go under `output_root`, `work_dir` and `config_dir` only |
-| Lossless conversion, proven | the SHA-256 of every plane, taken as Bio-Formats decodes it, must equal the SHA-256 of the same plane read back from the OME-TIFF by tifffile and by Bio-Formats; dtype and values are never changed |
+| Lossless conversion, proven | the SHA-256 of every plane, taken as Bio-Formats decodes it, must equal the SHA-256 of the same plane read back from the OME-TIFF by tifffile and by Bio-Formats; dtype and values are never changed. Both read-backs also compare the channel names and the pixel sizes with what was written (since 1.1.0) |
 | All vendor metadata kept | every vendor key/value Bio-Formats parses is stored as OME `OriginalMetadata` and in `<base>.original_metadata.json` |
 | Metadata corrections are explicit | empty OME fields are filled from vendor keys, non-empty fields are not overwritten; the one correction, the cellSens emission-wavelength offset of Bio-Formats 8.0.0 (wavelengths shifted by one channel when a transmitted-light channel comes first), is applied only when the channel counts match; every change is listed in `metadata_corrections.csv` |
 | Valid OME | the OME-XML is validated against the OME schema before a file is accepted |
@@ -78,7 +83,7 @@ conda activate lmproc
 python -m unittest discover -s tests/lmproc
 ```
 
-All commands are run from the repository root. The tests (249: 183 for the core package, 66 for `lmproc.qc`) use
+All commands are run from the repository root. The tests (267: 201 for the core package, 66 for `lmproc.qc`) use
 synthetic inputs that they generate themselves; no microscope data are needed. The Bio-Formats round-trip tests need
 Java and the Bio-Formats jar from the environment and are skipped without them. `lmproc/bf.py` finds both in the conda
 environment; the environment variables `LMPROC_BF_JAR` and `LMPROC_JVM` point it elsewhere.
@@ -89,7 +94,8 @@ repository root in that case (`set PYTHONPATH=%CD%` in `cmd`, `$env:PYTHONPATH =
 
 ## Run
 
-1. Copy `config/lmproc/pipeline.example.yaml` to a location **outside this repository** and fill in every
+1. Copy `config/lmproc/pipeline.example.yaml` to a location **outside this repository** (from a pip installation:
+   `python -m improc templates lmproc --out <file>`) and fill in every
    `<placeholder>` (`sources`, `output_root`, `work_dir`, `config_dir`, and `timezone`: the IANA time-zone name of
    the site where the instruments run, in which acquisition dates are taken).
 2. Catalogue, then review the proposed folder names:

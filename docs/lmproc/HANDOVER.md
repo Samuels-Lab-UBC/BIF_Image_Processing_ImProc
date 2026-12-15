@@ -4,21 +4,21 @@ Read this first. Last updated 2026-12-06.
 
 ## State
 
-1. `lmproc` 1.0.0: five pipeline steps, run as `python -m lmproc --config <pipeline.yaml> --steps <names>`:
+1. `lmproc` 1.1.0: five pipeline steps, run as `python -m lmproc --config <pipeline.yaml> --steps <names>`:
    `catalog`, `convert`, `render`, `analyse` (with the combined per-micrograph PDF of `combine.py`) and `report`
    (see `WORKFLOW.md`). Two run-level tools: `python -m lmproc.tools.qa_full_run` and
    `python -m lmproc.tools.crosscheck_lif`.
 2. Modules: `cli`, `catalog`, `dedupe`, `naming`, `constructs`, `channels`, `bf` (Bio-Formats through JPype),
    `convert`, `csmip`, `render`, `scalebar`, `analysis`, `spectral`, `flim`, `combine`, `report`, and `tools/`.
-3. `lmproc.qc` 1.0.0: second-level quality control in 14 steps, run as `python -m lmproc.qc <step>`: `validate`,
+3. `lmproc.qc` 1.1.0: second-level quality control in 14 steps, run as `python -m lmproc.qc <step>`: `validate`,
    `intensity-metrics`, `dup-hash`, `dup-apply`, `intensity-flags`, `intensity-report`, `flim-flags`, `review-select`,
    `review-sheets`, `consolidate`, `avg-thumbnails`, `avg-build`, `avg-summary`, `references`. Input tables:
    `qc/INPUT_SCHEMA.md`; methods: `qc/METHODS.md`; configuration template: `config/lmproc/qc/qc.example.yaml`.
    Reference tables of published lifetimes and spectra ship in `lmproc/qc/references/`.
 4. Configuration: `config/lmproc/pipeline.example.yaml` (placeholders only) and the parameter blocks
    `config/lmproc/blocks/analysis.yaml` and `flim.yaml`, identical to the module `DEFAULTS` (checked by tests).
-5. Tests: 249 unit tests on synthetic inputs only (`python -m unittest discover -s tests/lmproc`), all passing:
-   183 for the core package and 66 for `lmproc.qc`.
+5. Tests: 267 unit tests on synthetic inputs only (`python -m unittest discover -s tests/lmproc`), all passing:
+   201 for the core package and 66 for `lmproc.qc`.
 
    | Module | Tests | Covers |
    |---|---|---|
@@ -34,16 +34,21 @@ Read this first. Last updated 2026-12-06.
    | `test_combine` | 3 | combined PDF (skipped without pypdf) |
    | `test_qa_no_flim` | 1 | `qa_full_run` on a run without FLIM |
    | `test_core_failure_reporting` | 28 | failures that must not pass silently: output-name collisions, a series that failed in `analyse`, `crosscheck_lif` and `qa_full_run` exit codes, damaged or partial tables, resume after an interrupted run |
+   | `test_installed_layout` | 5 | a run started from an installed package without a clone: the installed template, the placeholder refusal, the installed analysis block, the clone's own files first |
    | `test_failed_conversions` | 13 | a failed or unverified conversion is never rendered or reported as verified; unnamed channels; a moved archive is not reconverted; the tools refuse to write into the repository |
+   | `test_readback_metadata` | 13 | metadata in the two read-backs (1.1.0): a pixel size that reads back with another value or not at all, a renamed channel, OME-XML that cannot be parsed; names and sizes are compared as parsed XML; a conversion still passes and a doubled pixel size is rejected by both readers |
+   | `test_everyday_fixes` | 16 | added after 1.1.0: LAS X tile scans and the one name resolver (trailing spaces, an occurrence that does not exist in the catalogue, spectral windows and lifetime track), files directly in a source folder, output folders inside a source folder and `combined_dir` refused, the four tables checked by `intensity-report` |
    | `qc/test_rules` | 14 | evidence and intensity rules, excitation lines, duplicate application, pixel hash, bootstrap and seeds, page layout, scale bar |
    | `qc/test_schema_cli` | 11 | input-table validator, configuration, command line |
    | `qc/test_lifetime_references` | 9 | lifetime rules (single-pulse fit, phasor, prediction region, permutation test) and reference tables (columns, DOIs, offline use) |
    | `qc/test_pipeline` | 8 | the QC steps in order on a synthetic QC folder |
    | `qc/test_qc_failure_reporting` | 24 | QC failures that must not pass silently: rows that were not compared, missing or unreadable inputs, duplicate-scan gaps, lifetime flags without a recorded excitation line, exit codes of every step |
 
-   The private-reference check has 10 tests of its own in `tests/tools`.
-6. Whole repository at 1.0.0, each arm in its own pinned environment: `tests/lmproc` 249, `tests/emproc` 215
-   (1 optional Bio-Formats test skipped), `tests/improc` 29 (1 skipped), `tests/tools` 10.
+   The private-reference check and the installation check have 13 tests of their own in `tests/tools`, and the
+   evaluation scripts in `paper/` have 18.
+6. Whole repository at 1.1.0, each arm in its own pinned environment: `tests/lmproc` 267, `tests/emproc` 232
+   (1 optional Bio-Formats test skipped), `tests/improc` 49 (1 skipped), `tests/tools` 31; and the wheel installed
+   from outside the clone (`tools/check_install.py`).
 
 ## Validation on real data
 
@@ -80,11 +85,16 @@ Validation on real data is done outside this repository; only the generic conclu
   `duplicates.hash_seed_manifest` reads) has not been ported.
 - The lifetime step of `lmproc.qc` (`flim-flags`) and its instrument constants are written for the Leica Stellaris 8
   DIVE only.
+- FLIM fits of `analyse` are screening estimates: the IRF is modelled, not measured, and the unit tests simulate decays
+  with the same IRF families the fit assumes (`FLIM_METHODS.md`, "What the results are"). Since 1.2.0 the
+  fit captions, the fits table notes and `<base>__flim_summary.json` (key `interpretation`) say so. TODO: that text has
+  not been checked on an output written from a real `.lif` (no FLIM test runs `analyse_lif_flim` end to end).
 - The reference tables in `lmproc/qc/references/` ship verified, but the cache of source pages they were built from is
   not redistributed; `references --online --refresh-open-sources` re-downloads the open-access part of it (publisher
   PDFs cannot be re-downloaded by the step; see `../../lmproc/qc/references/REFERENCES_NOTES.md`).
-- `pip install .` builds the package (`pyproject.toml`, distribution `improc-microscopy`), but the configuration
-  templates are not package data, so a pipeline is run from a clone of the repository (see `../../lmproc/README.md`).
+- `pip install .` builds the package (`pyproject.toml`, distribution `improc-microscopy`) with the configuration
+  templates and parameter blocks inside it (`improc/_config/`, since 1.0.1); a pip installation still needs a Java
+  runtime and the Bio-Formats jar for `lmproc` (`../INSTALL.md`).
 
 ## How to resume
 
@@ -109,8 +119,14 @@ done outside this repository; only its generic conclusion is recorded here.
 | Next step | Needs |
 |---|---|
 | Port the raw-data integrity manifest tool (`lmproc.tools`) | its tests on a synthetic folder |
-| Configuration templates shipped as package data, so that an installed package can run a pipeline | `pyproject.toml` package data and a test |
 | Continuous integration on Linux as well as Windows | lock files solved for linux-64 |
 | Unit test of `carries_fusion` in `report.build_reports` | none |
+| FLIM: tests with decays simulated under an IRF from another family than the fitted one, with the distance of the recovered lifetimes stated | none (offline) |
+| FLIM: tests of `select_model`, `quality_flag` and the PicoQuant histogram reader on synthetic files | none (offline) |
+| FLIM: the per-plane decays that are computed and never fitted: fit them or stop computing them, outputs and documents in agreement | the maintainer's choice |
+| FLIM: an option for a measured instrument response | the maintainer's yes |
+| FLIM: comparison with an independent open implementation (candidates FLIMLib, fit2x, FLIMKit) on public reference-dye data | the maintainer's yes; a test-only dependency and a download; licences not established |
+| FLIM: use of the PicoQuant export among the fetched public files | the maintainer's yes |
+| A second decoder in `convert` for formats other than `.lif` and `.nd2` (since after 1.1.0 `.lif` has one, liffile, and since 1.2.0 `.nd2`, nd2; every other format is recorded as "not compared") | per format a library that shares no code with Bio-Formats (what liffile and nd2 share: WORKFLOW.md, section 3.2); candidates by their package descriptions, none tried: `oiffile` (`.oif`, `.oib`), `czifile` or `pylibCZIrw` (`.czi`); no open decoder other than Bio-Formats is known for cellSens `.vsi`/`.ets`. Each is a new dependency and needs the maintainer's yes; tests on synthetic data |
 
 Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060

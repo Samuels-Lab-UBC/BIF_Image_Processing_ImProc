@@ -4,7 +4,7 @@
 lmproc.report - STEP 4. Tables that document exactly what happened.
 
 Written to <work_dir>/reports/:
-    conversion_log.csv        one row per series: status, verification, size, time
+    conversion_log.csv        one row per series: status, verification, size, time, pixel-size check
     worked_up_images.csv      the final list of processed images (e.g. for a
                               results appendix): folder, image, source, instrument,
                               dimensions, channels, pixel size, date, files; only
@@ -83,10 +83,43 @@ def duplicates_table(files: pd.DataFrame) -> pd.DataFrame:
     return d[[c for c in keep if c in d]]
 
 
+# Columns of catalog_files.csv and catalog_series.csv (written by lmproc.catalog) that hold text: names, paths,
+# identifiers and labels. pandas infers the type of a column from its values, so a column in which EVERY value is
+# all digits came back as numbers: session folders all named like 20240315 or 15579371 stopped the report step with
+# TypeError (folder_date_issues), and image names 001, 002, ... lost their leading zeros. read_catalog_csv keeps
+# these columns as text; numeric columns (series, sizes, bytes, ...) are read as before.
+CATALOG_TEXT_COLUMNS = (
+    "root", "path", "rel", "name", "stem", "ext", "session", "session_container", "rel_in_session", "file_class",
+    "reason", "reader", "canonical_copy", "content_sha256", "duplicate_relation", "converted_copy", "duplicate_of",
+    "series_pixel_sha256", "action", "series_class", "derived_rule", "parent_acquisition", "raw_parent",
+    "date_source", "date_status", "date_key", "dates_in_name", "acq_local_date", "name_session",
+    "name_session_rule", "out_folder", "naming_status", "construct", "construct_source", "out_base", "out_tif",
+    "out_png_dir")
+
+
+def read_catalog_csv(path: str) -> pd.DataFrame:
+    """Read catalog_files.csv or catalog_series.csv with every column of CATALOG_TEXT_COLUMNS as text (str).
+
+    Empty cells stay missing (NaN), as before; columns that the file does not have are ignored.
+    Raises pandas.errors.EmptyDataError for an empty file, like pandas.read_csv."""
+    return pd.read_csv(path, dtype={c: str for c in CATALOG_TEXT_COLUMNS})
+
+
+def _is_date(d) -> bool:
+    """True for an acquisition date; False for None and NaN (an undated series)."""
+    return d is not None and d == d
+
+
 def folder_date_issues(series: pd.DataFrame) -> pd.DataFrame:
-    """(a) dated session folders whose date matches none of their images
+    """(a) dated session folders whose date matches none of their DATED images
     (status FOLDER_DATE_MISMATCH); (b) every undated series that would have
-    been converted (status NODATE) - reported, never given an invented date."""
+    been converted (status NODATE) - reported, never given an invented date.
+
+    With ``undated.action: convert`` undated series keep the action "convert", so a
+    session folder can hold dated and undated series together. Only the dated ones
+    take part in (a): an undated series has no date that could match or contradict
+    the folder name, and it is listed under (b) instead. A folder whose converted
+    series are all undated gives no FOLDER_DATE_MISMATCH row."""
     cols = ["status", "session_folder", "date_in_name", "acquisition_dates", "n_series", "path", "series",
             "name", "date_source", "action"]
     if series.empty:
@@ -94,28 +127,48 @@ def folder_date_issues(series: pd.DataFrame) -> pd.DataFrame:
     fdi = []
     conv = series[series.action == "convert"]
     for sess, g in conv.groupby("session"):
+        sess = str(sess)                          # a folder name, even when a caller's frame holds it as a number
         named = nm.dates_in_text(sess)
-        acq = sorted(set(g.acq_local_date.astype(str)))
-        if named and not set(map(str, named)) & set(acq):
+        # str() of each dated value; None/NaN (undated) are left out. Not Series.astype(str):
+        # under pandas >= 3 it keeps missing values as float NaN, and sorting NaN with the
+        # date strings raised TypeError when undated series were converted.
+        acq = sorted({str(d) for d in g.acq_local_date if _is_date(d)})
+        if named and acq and not set(map(str, named)) & set(acq):
             fdi.append(dict(status="FOLDER_DATE_MISMATCH", session_folder=sess,
                             date_in_name=";".join(map(str, named)),
                             acquisition_dates=";".join(acq), n_series=len(g)))
     if "date_status" in series:
         und = series[(series.date_status == "NODATE") & ~series.action.astype(str).str.startswith("skip:")]
         for r in und.itertuples():
-            fdi.append(dict(status="NODATE", session_folder=r.session,
-                            date_in_name=";".join(map(str, nm.dates_in_text(r.session))),
+            fdi.append(dict(status="NODATE", session_folder=str(r.session),
+                            date_in_name=";".join(map(str, nm.dates_in_text(str(r.session)))),
                             acquisition_dates="", n_series=1, path=r.path, series=r.series, name=r.name,
                             date_source=r.date_source, action=r.action))
     return pd.DataFrame(fdi, columns=cols)
+
+
+def _pixel_size_check_columns(chk) -> dict:
+    """Columns of conversion_log.csv for the check of the pixel size against the vendor metadata
+    (lmproc.verify.check_pixel_size; since after 1.1.0): the outcome, the policy, and per axis X and Y both values
+    and their relative difference. A record written before the check gives 'not recorded' and empty values."""
+    if not isinstance(chk, dict):
+        return {"pixel_size_check": "not recorded", "pixel_size_policy": "",
+                **{f"pixel_size_{ax}_{k}": "" for ax in ("x", "y")
+                   for k in ("bioformats_um", "vendor_um", "relative_difference")}}
+    out = {"pixel_size_check": chk.get("outcome", ""), "pixel_size_policy": chk.get("policy", "")}
+    for ax in ("x", "y"):
+        a = (chk.get("axes") or {}).get(ax) or {}
+        for k in ("bioformats_um", "vendor_um", "relative_difference"):
+            out[f"pixel_size_{ax}_{k}"] = "" if a.get(k) is None else a[k]
+    return out
 
 
 def build_reports(cfg: dict, versions: dict, log=print) -> dict:
     wd = cfg["work_dir"]
     rd = os.path.join(wd, "reports")
     os.makedirs(rd, exist_ok=True)
-    files = pd.read_csv(os.path.join(wd, "catalog_files.csv"))
-    series = pd.read_csv(os.path.join(wd, "catalog_series.csv"))
+    files = read_catalog_csv(os.path.join(wd, "catalog_files.csv"))
+    series = read_catalog_csv(os.path.join(wd, "catalog_series.csv"))
     reps = _load_reports(series)
 
     log_rows, wu, ch_rows, corr, csn = [], [], [], [], []
@@ -131,7 +184,8 @@ def build_reports(cfg: dict, versions: dict, log=print) -> dict:
             planes_identical_bioformats=str(bfv.get("planes_identical", "")),
             ome_xml_schema_valid=v.get("ome_xml_schema_valid"),
             original_metadata_annotations=v.get("checks", {}).get("original_metadata_annotations"),
-            seconds=d.get("seconds", {}).get("total")))
+            seconds=d.get("seconds", {}).get("total"),
+            **_pixel_size_check_columns(v.get("pixel_size_check"))))
         chans = json.loads(r["channels"])
         if isinstance(d.get("channels"), list) and len(d["channels"]) == len(chans):
             chans = d["channels"]                 # as written at conversion (CSMIP names: lmproc/csmip.py)

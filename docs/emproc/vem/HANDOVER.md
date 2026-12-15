@@ -4,17 +4,25 @@ Read this first. Last updated 2026-12-06.
 
 ## State
 
-1. vEmProc (`emproc.vem`, emproc 1.0.0): ten steps (see `WORKFLOW.md`), run as `python -m emproc.vem`; the former
+1. vEmProc (`emproc.vem`, emproc 1.1.0): ten steps (see `WORKFLOW.md`), run as `python -m emproc.vem`; the former
    command `python -m emproc` is kept as a deprecated alias. Readers for MRC, the depth-resampling sidecar,
    the Dragonfly session container and binary STL.
-2. Tests: 136 unit tests on synthetic inputs only (`tests/emproc/vem`, generators in `synth.py`), all passing in the
+2. Tests: 143 unit tests on synthetic inputs only (`tests/emproc/vem`, generators in `synth.py`), all passing in the
    pinned environment: session container and run tables (`test_caifz`, 24), command line and configuration checks
    (`test_cli`, 25), MRC, depth-resampling sidecar, noise and STL readers (`test_readers`, 15), the `session-read` step
    with its hard checks and layout controls (`test_session_read`, 9), the other steps (`test_steps`, 32), the
    export macro outside Dragonfly, against a stand-in object model, with `export-compare` on its output
    (`test_macro`, 12), and the failure paths: a truncated or unreadable volume, a missing or wrong-length sidecar, an
    unrequested session and a zero-filled resampled volume each end a run with exit code 1
-   (`test_failure_paths`, 19). The private-reference check has 10 tests of its own in `tests/tools`.
+   (`test_failure_paths`, 19), the export macro found in an installed package (`test_installed_macro`, 3), and which
+   files the `mrc` step reads: `.map` and `.mrcs` with the MRC2014 stamp, others listed as skipped (`test_mrc_extensions`, 4).
+   Added after 1.1.0: a `work_dir` inside a source folder is refused (`test_output_folders`, 2); the MRC reader in
+   both byte orders and four voxel modes, modes it does not read refused, the cross-check with a second reader
+   (against a stand-in; the test with the library `mrcfile` itself is skipped where it is not installed) and
+   `session_read.controls` under `enforce` and `report` (`test_mrc_reader`, 18, one of them skipped without
+   `mrcfile`).
+   The private-reference check and the installation check have 13 tests of their own in `tests/tools`, and the
+   evaluation scripts in `paper/` have 18.
 3. Validation on real data is done outside this repository. What may be said here: before 1.0.0, all steps except
    `export-compare` were run on real acquisition files and sessions, and their tables were identical to those of the
    earlier implementation from which this package was ported, apart from intended changes (file names, generic
@@ -41,6 +49,10 @@ Read this first. Last updated 2026-12-06.
 - The Dragonfly export macro (`macros/emproc`) has been run inside one Dragonfly version (2027.1.0.2243) only.
 - Session reader: image channels other than unsigned 8-bit, rotated objects and time series are not handled; the older
   container type (`ORSZ`) is not read (the steps say so in one line).
+- MRC reader (since 1.2.0): big-endian files and modes 1, 2 and 6 are tested on files written by the tests
+  only; no real big-endian or 16-bit volume has been read. The cross-check with `mrcfile` (`mrc.crosscheck`) has not
+  been run against the library itself, which is not in the environment files (adding it waits for the maintainer's
+  yes). A public volume as evidence for this arm is not part of this change.
 - Surface areas come from marching cubes (Lewiner case table) and are not matched to Dragonfly's estimator: on eight
   real labels they were 0.03 % below to 2.2 % above Dragonfly's printed values (the classic case table reproduces the
   two largest differences), and 18 % above for one label whose printed value excluded an enclosed label. Volumes and
@@ -48,8 +60,8 @@ Read this first. Last updated 2026-12-06.
 - Memory: about 14.3 GiB peak on a session whose label images have about 0.66 billion voxels (`session-read`,
   `morpho`, `traced`).
 - `morpho` does not yet take a mesh as a second surface estimate; `mesh` compares enclosed volume and bounding box only.
-- `pip install .` builds the package (`pyproject.toml`, distribution `improc-microscopy`), but the configuration
-  templates are not package data, so a pipeline is run from a clone of the repository (see `../../../emproc/vem/README.md`).
+- `pip install .` builds the package (`pyproject.toml`, distribution `improc-microscopy`) with the configuration
+  templates and the Dragonfly export macro inside it (`improc/_config/`, `improc/_macros/`, since 1.0.1).
 
 ## How to resume
 

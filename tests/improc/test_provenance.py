@@ -90,6 +90,7 @@ class IsolatedConfig(unittest.TestCase):
         self.cfg = self.dir / "cfg"
         self._env = mock.patch.dict(os.environ, {pv.ENV_CONFIG_DIR: str(self.cfg)})
         self._env.start()
+        os.environ.pop(pv.ENV_IDENTICAL_BYTES, None)            # the default mode, whatever the shell has set
         pv._install_cache.clear()
         pv.set_embedding(None)
 
@@ -194,7 +195,7 @@ class TestRoundTrip(IsolatedConfig):
     def test_png(self):
         p = self.dir / "a.png"
         Image.fromarray(np.zeros((4, 4), np.uint8)).save(p)
-        rec = pv.record("lmproc", "render", config=b"cfg: 1\n")
+        rec = pv.record("lmproc", "render")
         pv.embed_png(p, rec=rec)
         self.assertEqual(pv.read_png(p), rec)
         with Image.open(p) as im:                               # standard readers see it too
@@ -204,7 +205,7 @@ class TestRoundTrip(IsolatedConfig):
     def test_tiff(self):
         p = self.dir / "a.ome.tif"
         tifffile.imwrite(p, np.zeros((2, 8, 8), np.uint8), ome=True, metadata={"axes": "CYX"})
-        rec = pv.record("vem", "export", config={"a": 1})
+        rec = pv.record("vem", "export", conversion_id="0" * 64)    # the optional key round-trips too
         pv.embed_tiff(p, rec=rec)
         self.assertEqual(pv.read_tiff(p), rec)
         with tifffile.TiffFile(p) as tif:
@@ -262,30 +263,58 @@ class TestRoundTrip(IsolatedConfig):
         self.assertTrue(p.read_bytes().startswith(original))  # incremental: nothing rewritten
         self.assertEqual(pv.read_pdf(p), rec)
         xmp = pv.read_pdf_xmp(p)
-        self.assertEqual(xmp["run_id"], rec["run_id"])
+        as_text = {k: "" if v is None else v for k, v in rec.items()}   # XMP holds text: null is written as empty
+        self.assertEqual({k: xmp[k] for k in rec}, as_text)
+        self.assertEqual(xmp["run_id"], pv.run_record()["run_id"])   # by default the file names its run (as 1.1.0)
         rd = PdfReader(str(p))
         self.assertEqual(rd.metadata.get("/Author"), "Reilly J. Perovich")   # existing keys kept
         self.assertEqual(len(rd.pages), 1)
         self.assertEqual(rd.pages[0].extract_text(), text0)
         self.assertEqual(pv.embed_pdf(p, rec=rec), "skipped")   # a second call never stacks records
+        # with identical bytes (IMPROC_IDENTICAL_BYTES=1) neither the document information nor the XMP holds a run key
+        q = self.dir / "b.pdf"
+        q.write_bytes(original)
+        with mock.patch.dict(os.environ, {pv.ENV_IDENTICAL_BYTES: "1"}):
+            same = pv.record("lmproc", "analyse")
+        self.assertEqual(pv.embed_pdf(q, rec=same), "embedded")
+        self.assertEqual(pv.read_pdf(q), same)
+        self.assertFalse(set(pv.RUN_KEYS) & set(pv.read_pdf_xmp(q)))
 
     def test_record_keys_and_values(self):
-        rec = pv.record("lmproc", "render", config=b"x")
-        self.assertEqual(tuple(rec), pv.RECORD_KEYS)
+        """Schema improc-provenance/2: by default the embedded record ends with the run keys of run_record() (run
+        id, install id, start time, configuration hash), as in 1.1.0; with identical bytes (IMPROC_IDENTICAL_BYTES=1)
+        it holds only values that are the same in every run of one version, and the run keys are in the manifest
+        only."""
+        pv.start_run(b"x")
+        rec = pv.record("lmproc", "render")
+        self.assertEqual(tuple(rec), pv.RECORD_KEYS + pv.RUN_KEYS)
         self.assertEqual((rec["tool"], rec["author"], rec["orcid"], rec["license"], rec["schema"]),
-                         ("ImProc", "Reilly J. Perovich", "0009-0002-2767-9060", "Apache-2.0", "improc-provenance/1"))
+                         ("ImProc", "Reilly J. Perovich", "0009-0002-2767-9060", "Apache-2.0", "improc-provenance/2"))
         self.assertEqual(rec["repository"], "https://github.com/reillyperovich/ImProc")
-        self.assertEqual(rec["config_sha256"], hashlib.sha256(b"x").hexdigest())
-        self.assertEqual(uuid.UUID(rec["run_id"]).version, 4)
-        self.assertRegex(rec["created_utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+        self.assertEqual({k: rec[k] for k in pv.RUN_KEYS}, pv.run_record())
+        self.assertEqual(tuple(pv.record("lmproc", "convert", conversion_id="c")),
+                         pv.RECORD_KEYS + ("conversion_id",) + pv.RUN_KEYS)
+        os.environ[pv.ENV_IDENTICAL_BYTES] = "1"
+        same = pv.record("lmproc", "render")
+        self.assertEqual(tuple(same), pv.RECORD_KEYS)
+        self.assertEqual(same, {k: rec[k] for k in pv.RECORD_KEYS})
+        run = pv.run_record()
+        self.assertEqual(tuple(run), pv.RUN_KEYS)
+        self.assertEqual(run["config_sha256"], hashlib.sha256(b"x").hexdigest())
+        self.assertEqual(uuid.UUID(run["run_id"]).version, 4)
+        self.assertRegex(run["created_utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+        self.assertEqual(pv.run_record(config=b"y")["config_sha256"], hashlib.sha256(b"y").hexdigest())
         pv.start_run(None)
-        self.assertIsNone(pv.record("a", "b")["config_sha256"])
+        self.assertIsNone(pv.run_record()["config_sha256"])
+        self.assertEqual(pv.record("lmproc", "render"), same)          # another run: the same record
+        self.assertEqual(tuple(pv.record("lmproc", "convert", conversion_id="c")),
+                         pv.RECORD_KEYS + ("conversion_id",))
 
     def test_new_run_new_run_id(self):
         a = pv.start_run()["run_id"]
         b = pv.start_run()["run_id"]
         self.assertNotEqual(a, b)
-        self.assertEqual(pv.record("x", "y")["run_id"], b)
+        self.assertEqual(pv.run_record()["run_id"], b)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -384,6 +413,7 @@ class TestInstallId(IsolatedConfig):
                 mock.patch.object(platform, "uname", boom):
             ids = [pv.install_id(self.dir / f"d{i}") for i in range(5)]
             rec = pv.record("lmproc", "render")
+            run = pv.run_record()
         self.assertEqual(len(set(ids)), 5)                        # random, not a function of the machine
         for iid in ids:
             u = uuid.UUID(iid)
@@ -397,15 +427,15 @@ class TestInstallId(IsolatedConfig):
                      safe(platform.node)}
         forbidden |= {os.environ.get(k, "").lower() for k in ("COMPUTERNAME", "USERNAME", "USER", "HOSTNAME")}
         forbidden = {f for f in forbidden if len(f) >= 3}
-        variable = [rec[k] or "" for k in ("run_id", "install_id", "created_utc", "config_sha256")]
+        variable = [run[k] or "" for k in pv.RUN_KEYS]
         for iid in ids + variable:
             text = iid.lower().replace("-", "")
             for f in forbidden:
                 self.assertNotIn(f.replace("-", ""), text)
         content = (self.dir / "d0" / "install_id").read_text(encoding="ascii")
         self.assertRegex(content, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\n$")
-        # the record carries no path of this machine
-        dumped = json.dumps(rec)
+        # the record and the run block carry no path of this machine
+        dumped = json.dumps([rec, run])
         self.assertNotIn(str(Path.home()).replace("\\", "\\\\"), dumped)
         self.assertNotIn(str(self.dir).replace("\\", "\\\\"), dumped)
 
@@ -488,9 +518,14 @@ class TestManifest(IsolatedConfig):
             self.assertEqual(e["sha256"], hashlib.sha256(p.read_bytes()).hexdigest())
             self.assertEqual(e["size"], p.stat().st_size)
         self.assertEqual(pv.verify_manifest(m[0]), [])
-        self.assertEqual(tuple(doc["record"]), pv.RECORD_KEYS)
-        self.assertEqual(doc["record"]["config_sha256"], hashlib.sha256(b"config: x\n").hexdigest())
+        self.assertEqual(tuple(doc["record"]), pv.RECORD_KEYS + pv.RUN_KEYS)     # as embedded: run keys by default
+        self.assertEqual(tuple(doc["run"]), pv.RUN_KEYS + ("identical_bytes",))
+        self.assertIs(doc["run"]["identical_bytes"], False)
+        self.assertEqual({k: doc["record"][k] for k in pv.RUN_KEYS}, {k: doc["run"][k] for k in pv.RUN_KEYS})
+        self.assertEqual(doc["run"]["config_sha256"], hashlib.sha256(b"config: x\n").hexdigest())
         self.assertEqual(doc["record"]["step"], "render,report")
+        self.assertEqual(doc["manifest_schema"], "improc-manifest/2")
+        self.assertEqual({e["class"] for e in doc["files"]}, {"data"})
         if Image is not None:
             self.assertEqual([e["embedded"] for e in doc["files"] if e["path"] == "p.png"], ["png: embedded (iTXt)"])
         text = m[0].read_text(encoding="utf-8")
@@ -586,8 +621,78 @@ class TestVemCliEndToEnd(IsolatedConfig):
             self.assertEqual(sorted(e["path"] for e in doc["files"]), on_disk)
             self.assertEqual(pv.verify_manifest(m), [])
             self.assertEqual(doc["record"]["arm"], "vem")
-            self.assertEqual(doc["record"]["config_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(doc["run"]["config_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSupersededManifest(IsolatedConfig):
+    """1.1.0: a manifest that a later run moved to _superseded/ is checked against the folder it was written for."""
+
+    def write_twice(self):
+        out = self.dir / "out"
+        out.mkdir()
+        roots = [out]
+        before = pv.snapshot_roots(roots)
+        pv.start_run(b"config: first\n")
+        (out / "a.csv").write_text("x\n1\n", encoding="utf-8")
+        (out / "b.csv").write_text("y\n2\n", encoding="utf-8")
+        first = pv.write_run_manifests(roots, before, "lmproc", "convert")[0]
+        self.assertEqual(pv.verify_manifest(first), [])
+        before = pv.snapshot_roots(roots)
+        pv.start_run(b"config: second\n")
+        (out / "c.csv").write_text("z\n3\n", encoding="utf-8")
+        second = pv.write_run_manifests(roots, before, "lmproc", "render")[0]
+        moved = sorted((out / "_superseded").glob("*__" + pv.MANIFEST_NAME))
+        self.assertEqual(len(moved), 1)
+        return out, moved[0], second
+
+    def test_base_of_a_current_and_of_a_superseded_manifest(self):
+        out, moved, second = self.write_twice()
+        self.assertEqual(pv.manifest_base(second), out)
+        self.assertEqual(pv.manifest_base(moved), out)
+        # the layout that a pipeline's own housekeeping uses: _superseded/<UTC>/improc_manifest.json
+        self.assertEqual(pv.manifest_base(out / "_superseded" / "20300101T000000Z" / pv.MANIFEST_NAME), out)
+
+    def test_superseded_manifest_verifies_from_where_it_lies(self):
+        out, moved, second = self.write_twice()
+        self.assertEqual(sorted(e["path"] for e in json.loads(moved.read_text(encoding="utf-8"))["files"]), ["a.csv", "b.csv"])
+        self.assertEqual(pv.verify_manifest(moved), [])                       # before 1.1.0: both reported as missing
+        self.assertEqual(pv.verify_manifest(second), [])
+
+    def test_a_file_replaced_by_a_later_run_is_reported_as_changed(self):
+        out, moved, _second = self.write_twice()
+        (out / "a.csv").write_text("x\n999\n", encoding="utf-8")
+        self.assertEqual(pv.verify_manifest(moved), ["a.csv: changed"])
+        (out / "b.csv").unlink()
+        self.assertEqual(pv.verify_manifest(moved), ["a.csv: changed", "b.csv: missing"])
+
+    def test_an_explicit_base_wins(self):
+        out, moved, _second = self.write_twice()
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        self.assertEqual(pv.verify_manifest(moved, base=elsewhere), ["a.csv: missing", "b.csv: missing"])
+
+    def test_tables_archived_beside_a_superseded_manifest_are_the_ones_checked(self):
+        # lmproc copies the earlier tables and their manifest to _superseded/<UTC>/ before it rewrites them
+        out = self.dir / "out2"
+        (out / "reports").mkdir(parents=True)
+        roots = [out]
+        before = pv.snapshot_roots(roots)
+        pv.start_run(b"config: first\n")
+        (out / "series.csv").write_text("a\n1\n", encoding="utf-8")
+        (out / "reports" / "r.md").write_text("first", encoding="utf-8")
+        (out / "kept.bin").write_bytes(b"not archived, not rewritten")
+        first = pv.write_run_manifests(roots, before, "lmproc", "catalog")[0]
+        arch = out / "_superseded" / "20300101T000000Z"
+        (arch / "reports").mkdir(parents=True)
+        for rel in ("series.csv", "reports/r.md", pv.MANIFEST_NAME):
+            (arch / rel).write_bytes((out / rel).read_bytes())
+        (out / "series.csv").write_text("a\n2\n", encoding="utf-8")          # the later run rewrites the tables
+        (out / "reports" / "r.md").write_text("second", encoding="utf-8")
+        self.assertEqual(pv.verify_manifest(first), ["reports/r.md: changed", "series.csv: changed"])
+        self.assertEqual(pv.verify_manifest(arch / pv.MANIFEST_NAME), [])      # archived copies + the file left in place
+        (arch / "series.csv").write_text("a\n3\n", encoding="utf-8")
+        self.assertEqual(pv.verify_manifest(arch / pv.MANIFEST_NAME), ["series.csv: changed"])

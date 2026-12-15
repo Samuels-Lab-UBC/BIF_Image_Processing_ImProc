@@ -1,8 +1,9 @@
-# ImProc 1.0.0 at the UBC Bioimaging Facility: quick start
+# ImProc 1.2.0 at the UBC Bioimaging Facility: quick start
 
 For staff and users of the UBC Bioimaging Facility (BIF). This repository is the facility copy of
-[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.0.0 (tag `bif-v1.0.0`): the code, tests,
-configuration templates and environments are those of ImProc v1.0.0, unchanged. The facility copy adds this page,
+[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.2.0 (tag `bif-v1.2.0`): the code, tests,
+configuration templates and environments are those of ImProc v1.2.0, unchanged. The earlier copy of ImProc v1.0.0
+is the tag `bif-v1.0.0`. The facility copy adds this page,
 the instrument and compute notes in [../UBC_RESOURCES.md](../UBC_RESOURCES.md), and a section in the README.
 
 ImProc is licensed under the Apache License, Version 2.0 ([LICENSE](../../LICENSE), [NOTICE](../../NOTICE)): you may
@@ -32,7 +33,7 @@ ImProc runs on the CPU; it does not need the GPU. Any Windows, macOS or Linux co
 ## 1. Get the code (once per release)
 
 ```bat
-git clone --branch bif-v1.0.0 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
+git clone --branch bif-v1.2.0 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
 ```
 
 Run every command below from that folder (the one that holds `README.md`).
@@ -56,9 +57,19 @@ micromamba run -n emproc-<you> python -m unittest discover -s tests/improc -t .
 micromamba run -n emproc-<you> python -m unittest discover -s tests/tools -t .
 ```
 
-Each command must end in `OK` (one optional test may be reported as skipped). The number of tests in each suite is
-given in [docs/lmproc/HANDOVER.md](../lmproc/HANDOVER.md). The tests use synthetic data only and need no network.
-If a test fails, stop and report it (section 5).
+Each command must end in `OK`; a few tests that need another operating system or an optional package may be
+reported as skipped. The number of tests in each suite is given in the table "The three arms" of the
+[README](../../README.md). The tests use synthetic data only and need no network. If a test fails, stop and report
+it (section 5).
+
+Then a first run on synthetic data, offline, in a new folder of your own (about a minute):
+
+```powershell
+micromamba run -n lmproc-<you> python -m improc quickstart <your folder>\improc_quickstart_lm
+micromamba run -n emproc-<you> python -m improc quickstart <your folder>\improc_quickstart_em
+```
+
+The last line must read `quickstart: ... OK` ([RUNNING.md](../../RUNNING.md)).
 
 ## 3. First run of each arm
 
@@ -73,17 +84,21 @@ Copy the arm's template to your configuration folder, replace every `<placeholde
 Run them with `micromamba run -n <env> ...` or after `micromamba activate <env>`. In the LmProc template, set
 `timezone` to `America/Vancouver`: acquisition dates are converted from UTC to that zone. LmProc then asks you to
 confirm the proposed names in `<config_dir>/sessions.csv` before `convert,render,analyse,report`. Exit code `0` =
-everything requested succeeded, `1` = at least one item failed or could not be verified (listed in the run log and
-the step's tables; the rest ran), `2` = command line or configuration refused, nothing started.
+everything requested succeeded, `1` = at least one item failed or could not be verified, or a run manifest could not
+be written (listed in the run log and the step's tables; the rest ran), `2` = command line or configuration refused,
+nothing started.
 
 Instrument specifics that matter: record SoRa versus 50 µm disk for every SpinSR image; Crossbeam voxel size is read
 from each run (never assumed); Hitachi SU8700 images need their `[SemImageFile]` sidecar next to them; Dragonfly macros
-run inside Dragonfly only ([macros/emproc/README.md](../../macros/emproc/README.md)).
+run inside Dragonfly only ([macros/emproc/README.md](../../macros/emproc/README.md)). For a `.vsi` whose `.ets`
+files lie in several `stack*` folders, the conversion identifier leaves out repeated file names; check such a source
+against the digests in `meta/<base>.conversion.json` ([KNOWN_ISSUES.md](../../KNOWN_ISSUES.md), entry 29).
 
 ## 4. Keep and cite
 
 Outputs are yours: keep the run folder's `run.log`, the reports, `improc_manifest.json` and the generated methods
-paragraph with your data. Please cite ImProc as given in [CITATION.cff](../../CITATION.cff) in publications,
+paragraph with your data. `python -m improc verify <output folder>` later checks every file against the manifest
+(exit code `0` all data files as written). Please cite ImProc as given in [CITATION.cff](../../CITATION.cff) in publications,
 presentations and reports that use its outputs. A manuscript describing ImProc is in preparation; once it is
 published, please cite it as well (see "How to cite" in the [README](../../README.md)). If ImProc is the only
 quantitative analysis of your microscopy research, consider inviting Reilly Perovich as a co-author on your paper or
