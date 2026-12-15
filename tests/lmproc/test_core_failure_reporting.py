@@ -20,6 +20,11 @@ reported as success (exit code 0 or status 'ok'). Each test fails on the code be
   G4   cli       a configuration that is not valid YAML: exit 2 with one line naming the file
   G5   convert   module header names the writer and what gates 'passed'
   C5   cli       the missing-template hint clones the release of the installed code
+  M1   cli       a run manifest (improc_manifest.json) that cannot be written: exit code 1, also when every
+                 step succeeded (since 1.2.0; until 1.1.0 the run ended with exit code 0)
+  P1   catalog   output paths over 250 characters: OutputPathTooLong (a ValueError) with the longest length, the
+                 characters to cut from output_root and the series; cli ends with exit code 1, the message in
+                 run.log and no traceback (until then: an uncaught ValueError and its traceback)
 
 Synthetic data only, generated here; no network. One test (B11, Bio-Formats units) needs Java and skips cleanly
 without it; every other test runs without Java (Bio-Formats objects are replaced by small stand-ins).
@@ -53,6 +58,7 @@ import lmproc  # noqa: E402
 from lmproc import analysis as an  # noqa: E402
 from lmproc import catalog as cat  # noqa: E402
 from lmproc import cli  # noqa: E402
+from lmproc import naming as nm  # noqa: E402
 from lmproc import spectral as spx  # noqa: E402
 
 TEMPLATE = os.path.join(REPO, "config", "lmproc", "pipeline.example.yaml")
@@ -224,6 +230,72 @@ def flim_module(fn):
 NO_SPECTRAL = {"index": [], "skipped": [], "missing": []}
 
 
+class TestOutputPathTooLong(unittest.TestCase):
+    """P1. A catalogue whose output paths would pass the Windows limit stops with a message that says what to do,
+    without a traceback."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lmproc_longpath_")
+        with open(TEMPLATE, encoding="utf8") as fh:
+            self.cfg = yaml.safe_load(fh)
+        self.cfg.update(timezone="Etc/GMT+8", config_dir=self.tmp, work_dir=os.path.join(self.tmp, "wd"))
+        sess = "2030_01_05_assay"
+        self.rows = [TestOutputNames.row("R", f"{sess}/{name}.vsi") for name in ("short", "a" * 90, "b" * 95)]
+        self.short_root = os.path.splitdrive(self.tmp)[0] + os.sep + "o"
+
+    def names(self, root):
+        self.cfg["output_root"] = root
+        return cat.assign_dates_and_names(pd.DataFrame(self.rows), self.cfg, all_sessions=["2030_01_05_assay"])
+
+    def test_the_message_gives_the_longest_path_the_characters_to_cut_and_the_series(self):
+        ok = self.names(self.short_root)                     # the same names with a short root: no stop
+        conv = ok[ok.action == "convert"]
+        lengths = dict(zip(conv.out_base, conv.max_path_len))
+        long_root = self.short_root + os.sep + "x" * (nm.MAX_OUTPUT_PATH - max(lengths.values()) + 20)
+        grow = len(long_root) - len(self.short_root)         # every path grows by the root's extra characters
+        over = sorted(b for b, n in lengths.items() if n + grow > nm.MAX_OUTPUT_PATH)
+        self.assertEqual(len(over), 2, lengths)              # the two long names pass the limit, "short" does not
+        longest = max(lengths.values()) + grow
+        with self.assertRaises(nm.OutputPathTooLong) as cm:
+            self.names(long_root)
+        self.assertIsInstance(cm.exception, ValueError)      # callers that caught ValueError still do
+        msg = str(cm.exception)
+        self.assertIn(f"2 series would write output paths longer than {nm.MAX_OUTPUT_PATH} characters", msg)
+        self.assertIn(f"the longest is {longest} characters, with an output_root of {len(long_root)} characters", msg)
+        self.assertIn(f"Shorten output_root by at least {longest - nm.MAX_OUTPUT_PATH} characters", msg)
+        self.assertEqual(msg.split("Output base names of these series:\n")[1].splitlines(), over)
+        cut = long_root[:len(long_root) - (longest - nm.MAX_OUTPUT_PATH)]
+        self.names(cut)                                       # cut by exactly that much: no stop
+
+    def test_cli_ends_with_exit_code_1_and_the_message_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            os.makedirs(cfg["sources"][0])
+            stop = nm.OutputPathTooLong("2 series would write output paths longer than 250 characters; TEST")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("lmproc.bf.start_jvm"), \
+                    mock.patch.object(cli, "collect_versions", return_value={"lmproc": "test"}), \
+                    mock.patch.object(cli, "run_steps", side_effect=stop), \
+                    mock.patch.object(cli._prov, "write_run_manifests", return_value=[]) as manifests, \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                code = cli.main(["--config", write_cfg(tmp, cfg), "--steps", "catalog"])
+            self.assertEqual(code, 1)
+            manifests.assert_called_once()
+            with open(os.path.join(cfg["work_dir"], "run.log"), encoding="utf8") as fh:
+                log = fh.read()
+            self.assertIn("catalog stopped: 2 series would write output paths longer than 250 characters; TEST", log)
+            self.assertIn("exit code 1: catalog_files.csv and catalog_series.csv were not written", log)
+            for text in (log, out.getvalue(), err.getvalue()):
+                self.assertNotIn("Traceback", text)
+            other = RuntimeError("an unexpected fault")      # any other exception still ends with its traceback
+            with mock.patch("lmproc.bf.start_jvm"), \
+                    mock.patch.object(cli, "collect_versions", return_value={"lmproc": "test"}), \
+                    mock.patch.object(cli, "run_steps", side_effect=other), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    cli.main(["--config", write_cfg(tmp, cfg), "--steps", "catalog"])
+
+
 class TestAnalysisStatus(unittest.TestCase):
     """A2. A track that raised makes the series not 'ok'; skips by design keep it 'ok'."""
 
@@ -303,9 +375,13 @@ class FakeLifImage:
     def __init__(self, name, planes):
         self.name, self.path, self.dims, self.uuid = name, name, ("Z", "Y", "X"), None
         self._planes = planes
+        self.shape, self.dtype = planes.shape, planes.dtype
 
     def asarray(self):
         return self._planes
+
+    def frame(self, Z=0):                    # liffile.LifImage.frame: one plane (lmproc.verify.second_decode_lif)
+        return self._planes[Z]
 
 
 class FakeLifFile:
@@ -338,7 +414,8 @@ class FakeSource:
 
     def series_info(self, s):
         name = "absent" if os.path.basename(self.path).startswith("nomatch") else "img"
-        return {"name": name, "image_count": 2}
+        return {"name": name, "image_count": 2, "size_z": 2, "size_c": 1, "size_t": 1, "size_y": 4, "size_x": 5,
+                "rgb_channel_count": 1, "pixel_type": "uint16"}
 
     def zct(self, s, i):
         return (i, 0, 0)
@@ -816,6 +893,51 @@ class TestStartAndConfig(unittest.TestCase):
         self.assertIn("written by tifffile (TiffWriter)", doc)
         self.assertIn("Recorded only, not part of 'passed'", doc)
         self.assertIn("PhysicalSizeX is read back and recorded, not compared", doc)
+
+
+class TestManifestFailure(unittest.TestCase):
+    """M1: a run whose manifest cannot be written is not reported as success."""
+
+    def run_with_manifest(self, refuse: bool):
+        from improc import provenance as pv
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = template_cfg(tmp)
+            out = cfg["output_root"]
+
+            def steps(*a, **k):                    # one step that writes one output and succeeds
+                os.makedirs(out, exist_ok=True)
+                with open(os.path.join(out, "table.csv"), "w", encoding="utf8") as fh:
+                    fh.write("a,b\n1,2\n")
+                return {}
+            real = pv.write_manifest
+
+            def write(folder, *a, **k):
+                if refuse and os.path.normcase(os.path.abspath(str(folder))) == os.path.normcase(os.path.abspath(out)):
+                    raise PermissionError(13, "Permission denied", os.path.join(out, pv.MANIFEST_NAME))
+                return real(folder, *a, **k)
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {pv.ENV_CONFIG_DIR: os.path.join(tmp, "improc_config")}), \
+                    mock.patch("lmproc.bf.start_jvm"), \
+                    mock.patch.object(cli, "collect_versions", return_value={"lmproc": "test"}), \
+                    mock.patch.object(cli, "run_steps", side_effect=steps), \
+                    mock.patch.object(pv, "write_manifest", side_effect=write), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                pv._install_cache.clear()
+                code = cli.main(["--config", write_cfg(tmp, cfg), "--steps", "catalog"])
+            pv._install_cache.clear()
+            written = os.path.exists(os.path.join(out, pv.MANIFEST_NAME))
+        return code, err.getvalue(), written
+
+    def test_manifest_written_exit_code_0(self):
+        code, err, written = self.run_with_manifest(refuse=False)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(written)
+
+    def test_unwritable_manifest_is_exit_code_1(self):
+        code, err, written = self.run_with_manifest(refuse=True)
+        self.assertEqual(code, 1, err)
+        self.assertFalse(written)
+        self.assertIn("run manifest(s) not written", err)
 
 
 if __name__ == "__main__":

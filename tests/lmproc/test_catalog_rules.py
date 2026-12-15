@@ -9,7 +9,8 @@ duplicates and exclusion), on SYNTHETIC data only. Every session, file and label
 
 Covered:
   1  undated series never crash: LIF child -> parent date, container date,
-     otherwise NODATE (held, listed in folder_date_issues.csv); folder_name(None)
+     otherwise NODATE (held, listed in folder_date_issues.csv); folder_name(None);
+     undated.action 'convert' with dated and undated series in one folder
   2  LIF channel descriptions: only the image's OWN ChannelDescription entries
      (synthetic LIF-like XML with nested FLIM-analysis children)
   3  lasx_derived rule (child of an image; '* separated' names)
@@ -148,6 +149,75 @@ class TestUndated(unittest.TestCase):
         self.assertIsNone(s.acq_local_date[2])
         self.assertTrue(s.date_source[2].startswith("NODATE"))
         self.assertEqual(s.action[2], "hold:NODATE")
+
+    def test_undated_action_convert_lists_undated_series_and_never_crashes(self):
+        """undated.action 'convert': undated series keep the action 'convert' (NODATE_ folders).
+        A dated session folder that holds dated AND undated series must not crash
+        folder_date_issues (pandas >= 3 keeps NaN in Series.astype(str)); the undated
+        series are listed as NODATE, and only dated images decide FOLDER_DATE_MISMATCH."""
+        cfg = dict(self.cfg, undated={"inherit_container_date": True, "action": "convert"})
+        mixed, only_undated, wrong = "26_10_2030_assay_a", "27_10_2030_assay_b", "28_10_2030_assay_c"
+
+        def row(sess, stem, **kw):
+            return series_row(name=stem.upper(), path=os.path.join("R", sess, stem + ".vsi"),
+                              rel=os.path.join(sess, stem + ".vsi"), session=sess, stem=stem, **kw)
+        rows = [row(mixed, "a1", acquisition_date="2030-10-26T20:00:00"),   # 13:00 local, matches the folder
+                row(mixed, "a2"),                                            # undated, own container
+                row(only_undated, "b1"),                                     # undated, nothing dated in folder
+                row(wrong, "c1", acquisition_date="2030-10-15T20:00:00"),    # dated, folder says 28 Oct
+                row(wrong, "c2")]                                            # undated
+        s = cat.assign_dates_and_names(pd.DataFrame(rows), cfg, all_sessions=[mixed, only_undated, wrong])
+        undated = [1, 2, 4]
+        self.assertEqual(s.date_status[undated].tolist(), ["NODATE"] * 3)
+        self.assertEqual(s.action[undated].tolist(), ["convert"] * 3)        # converted, not held
+        from lmproc.report import folder_date_issues
+        fdi = folder_date_issues(s)                                          # raised TypeError before the fix
+        self.assertEqual(sorted(fdi[fdi.status == "NODATE"].path.tolist()), sorted(s.path[undated].tolist()))
+        mism = fdi[fdi.status == "FOLDER_DATE_MISMATCH"]
+        # only the folder whose DATED image contradicts its name; undated series neither match nor contradict
+        self.assertEqual(mism.session_folder.tolist(), [wrong])
+        self.assertEqual(mism.acquisition_dates.tolist(), ["2030-10-15"])  # no 'nan'/'None' among the dates
+        self.assertEqual(mism.n_series.tolist(), [2])
+        # the same rows with the default hold: undated series are held and still listed
+        s_hold = cat.assign_dates_and_names(pd.DataFrame(rows), self.cfg,
+                                            all_sessions=[mixed, only_undated, wrong])
+        self.assertEqual(s_hold.action[undated].tolist(), ["hold:NODATE"] * 3)
+        fdi_hold = folder_date_issues(s_hold)
+        self.assertEqual(sorted(fdi_hold[fdi_hold.status == "NODATE"].path.tolist()),
+                         sorted(s.path[undated].tolist()))
+        self.assertEqual(fdi_hold[fdi_hold.status == "FOLDER_DATE_MISMATCH"].session_folder.tolist(), [wrong])
+
+    def test_all_digit_session_and_image_names_read_back_as_text(self):
+        """Session folders and image names that are all digits (a date folder such as 20301026, a record number,
+        images 001 and 002) stay text when the report and the conversion read the catalogue back. pandas reads a
+        column whose every value is all digits as numbers; before read_catalog_csv the report step stopped with
+        TypeError in folder_date_issues and leading zeros were lost."""
+        from lmproc.report import folder_date_issues, read_catalog_csv
+        dated, undated = "20301026", "15579371"
+
+        def row(sess, stem, **kw):
+            return series_row(name=stem, path=os.path.join("R", sess, stem + ".vsi"),
+                              rel=os.path.join(sess, stem + ".vsi"), session=sess, stem=stem, **kw)
+        rows = [row(dated, "001", acquisition_date="2030-10-15T20:00:00"),   # dated; the folder says 26 Oct
+                row(undated, "002")]                                         # undated
+        cfg = dict(self.cfg, undated={"inherit_container_date": True, "action": "convert"})
+        s = cat.assign_dates_and_names(pd.DataFrame(rows), cfg, all_sessions=[dated, undated])
+        os.makedirs(self.cfg["work_dir"], exist_ok=True)
+        csv_path = os.path.join(self.cfg["work_dir"], "catalog_series.csv")
+        s.to_csv(csv_path, index=False)                                      # as lmproc.catalog writes it
+        self.assertEqual(pd.read_csv(csv_path).session.dtype.kind, "i")      # the case: pandas alone gives numbers
+        back = read_catalog_csv(csv_path)
+        self.assertEqual(back.session.tolist(), [dated, undated])
+        self.assertEqual(back.stem.tolist(), ["001", "002"])                 # leading zeros kept
+        self.assertEqual(back.out_base.tolist(), s.out_base.tolist())
+        self.assertEqual(back.series.dtype.kind, "i")                        # numeric columns stay numeric
+        fdi = folder_date_issues(back)                                       # raised TypeError before the fix
+        self.assertEqual(fdi[fdi.status == "FOLDER_DATE_MISMATCH"].session_folder.tolist(), [dated])
+        self.assertEqual(fdi[fdi.status == "FOLDER_DATE_MISMATCH"].date_in_name.tolist(), ["2030-10-26"])
+        self.assertEqual(fdi[fdi.status == "NODATE"].session_folder.tolist(), [undated])
+        # a frame that already holds the folder names as numbers (read by another tool) is accepted too
+        fdi_int = folder_date_issues(back.assign(session=[int(dated), int(undated)]))
+        self.assertEqual(fdi_int.session_folder.tolist(), fdi.session_folder.tolist())
 
 
 # --------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-# Installing ImProc 1.1.0
+# Installing ImProc 1.2.0
 
 ImProc is distributed as one Python distribution, **`improc-microscopy`**, which provides the import packages
 `lmproc` (with `lmproc.qc` and `lmproc.tools`) and `emproc` (with `emproc.vem` and `emproc.sem`) and three
@@ -12,8 +12,8 @@ commands:
 
 `python -m lmproc.qc` (quality control) and `python -m emproc --arms` have no separate console command.
 
-ImProc 1.1.0 is **not on PyPI**. Install it from the GitHub tag `v1.1.0` as shown below. The PyPI name `improc`
-belongs to an unrelated project: `pip install improc` does **not** install this software.
+ImProc 1.2.0 is on PyPI as **`improc-microscopy`**, and can also be installed from the GitHub tag `v1.2.0` as shown
+below. The PyPI name `improc` belongs to an unrelated project: `pip install improc` does **not** install this software.
 
 There are two routes:
 
@@ -28,11 +28,11 @@ There are two routes:
 
 | I want to | Route | What to install |
 |---|---|---|
-| Convert, render and analyse light-microscopy vendor files (`lmproc`: catalog, convert, render, analyse, report), including FLIM | conda | clone at `v1.1.0`, `environment-lmproc.yml` |
+| Convert, render and analyse light-microscopy vendor files (`lmproc`: catalog, convert, render, analyse, report), including FLIM | conda | clone at `v1.2.0`, `environment-lmproc.yml` |
 | Run LmProc quality control only (`python -m lmproc.qc`) on an existing archive | pip or conda | `improc-microscopy[qc]` |
 | Process FIB-SEM volumes and Dragonfly sessions (`vemproc`) | pip or conda | `improc-microscopy[em]`, or `environment-emproc.yml` |
 | Process single SEM micrographs (`semproc`) | pip or conda | `improc-microscopy` (no extra), or `environment-emproc.yml` |
-| Reproduce a published run exactly | conda | the environment file **and** its lock file (`environment-*.lock.txt`) |
+| Reproduce a published run exactly | conda | the environment file **and** the lock file of the platform (`environment-<arm>.lock.txt` for 64-bit Windows, `environment-<arm>.linux-64.lock.txt` for 64-bit Linux) |
 | Everything | conda | both environment files |
 
 ## Route 1: conda (full functionality)
@@ -44,7 +44,7 @@ path such as `C:\ImProc`: package extraction under deep folders exceeds the 260-
 `conda env create` fails.
 
 ```bat
-git clone --branch v1.1.0 --depth 1 https://github.com/reillyperovich/ImProc.git
+git clone --branch v1.2.0 --depth 1 https://github.com/reillyperovich/ImProc.git
 cd ImProc
 conda env create -f environment-lmproc.yml
 conda env create -f environment-emproc.yml
@@ -83,13 +83,19 @@ environment or conda environment.
 The exact line for this release, with every extra:
 
 ```bat
-python -m pip install "improc-microscopy[all] @ git+https://github.com/reillyperovich/ImProc.git@v1.1.0"
+python -m pip install "improc-microscopy[all] @ git+https://github.com/reillyperovich/ImProc.git@v1.2.0"
 ```
 
 Without git, the same tag as an archive:
 
 ```bat
-python -m pip install "improc-microscopy[all] @ https://github.com/reillyperovich/ImProc/archive/refs/tags/v1.1.0.zip"
+python -m pip install "improc-microscopy[all] @ https://github.com/reillyperovich/ImProc/archive/refs/tags/v1.2.0.zip"
+```
+
+From PyPI (the distribution `improc-microscopy`), no git is needed and pip chooses the newest release:
+
+```bat
+python -m pip install "improc-microscopy[all]"
 ```
 
 Replace `[all]` with the extras you need, for example `[em]` or `[qc,flim]`, or leave it out for the core only.
@@ -109,7 +115,7 @@ A copy never replaces an existing file and is refused inside the installation fo
 templates themselves, install from a clone in editable mode instead; the clone's own files are then used:
 
 ```bat
-git clone --branch v1.1.0 --depth 1 https://github.com/reillyperovich/ImProc.git
+git clone --branch v1.2.0 --depth 1 https://github.com/reillyperovich/ImProc.git
 cd ImProc
 python -m pip install -e ".[all]"
 ```
@@ -121,7 +127,7 @@ and pypdf. That is enough to import every package, print the help of every comma
 
 | Extra | Adds | Needed for |
 |---|---|---|
-| `bioformats` | JPype1, imagecodecs, zarr | LmProc `catalog`/`convert` and every `lmproc` run (the command starts the JVM with Bio-Formats for each run). **Also needs a JVM and `bioformats_package.jar`, which pip cannot install.** |
+| `bioformats` | JPype1, imagecodecs, zarr, nd2 (which brings dask, ome-types and pydantic) | LmProc `catalog`/`convert` and every `lmproc` run (the command starts the JVM with Bio-Formats for each run). **Also needs a JVM and `bioformats_package.jar`, which pip cannot install.** |
 | `flim` | phasorpy (which brings xarray and scikit-learn), scipy | LmProc FLIM analysis (fits, phasors). PTU raw exports also need `ptufile` (optional, untested, not included). |
 | `qc` | scipy, requests | `python -m lmproc.qc` steps intensity-metrics and flim-flags (scipy); `references --online` (requests) |
 | `em` | scipy, scikit-image, zstandard | vEmProc truez, morpho and traced (scipy), morpho (scikit-image), decoding of Dragonfly sessions in session-read, export-compare, morpho, traced and mesh (zstandard). vEmProc inventory, mrc, session-index and versions need only the core. |
@@ -145,7 +151,11 @@ The environment files pin the packages that ImProc imports, not their dependenci
 newest compatible dependencies: in a fresh build of `environment-lmproc.yml` on 2026-12-06, six of them were newer
 than in `environment-lmproc.lock.txt` (fonttools, idna, pip, pyside6, shiboken6, tornado; patch or minor versions).
 The lock file records the environment in which the tests were run; compare it with `conda list` when a result must
-match a published run exactly.
+match a published run exactly. The lock files `environment-lmproc.lock.txt` and `environment-emproc.lock.txt` are for
+64-bit Windows (`win-64`). For 64-bit Linux, `environment-lmproc.linux-64.lock.txt` and
+`environment-emproc.linux-64.lock.txt` are explicit lock files: `conda create --name lmproc --file
+environment-lmproc.linux-64.lock.txt` (or `micromamba create`) installs exactly the conda packages listed, then the
+`pip install --no-deps ...` line in the header of the lmproc file adds the packages that pip installed.
 
 ## Known limits of a plain pip install
 
@@ -184,30 +194,34 @@ python -m improc provenance --show
 python -m improc templates --list
 ```
 
-Each command exits with code 0. The version printed is `1.1.0`.
+Each command exits with code 0. The version printed is `1.2.0`.
 
 The same checks, and more (every template found in the installed package and copied unchanged, an unfilled
-LmProc template refused for its placeholders, the analysis parameters read from the installed block), are made
-by one script of the repository. Run it with the Python of the environment that holds the installation, from a
+LmProc template refused for its placeholders, the analysis parameters read from the installed block, and the quick
+start `python -m improc quickstart` for every arm the installation can run), are made by one script of the
+repository. Run it with the Python of the environment that holds the installation, from a
 folder outside any clone:
 
 ```bat
 python <clone>\tools\check_install.py --repo <clone>
 ```
 
-It prints PASS or FAIL per check and exits 0 when every check passed. The continuous integration of the
+It prints PASS or FAIL per check, or SKIP for an arm of the quick start that the installation cannot run (LmProc
+where no Java runtime and no Bio-Formats jar are found, as after a pip installation), and exits 0 when every check
+passed. The continuous integration of the
 repository runs it on a new installation of the wheel for every pull request.
 
 ## Linux and Slurm clusters
 
-The conda route works on 64-bit Linux with the same environment files; only the lock files are Windows-specific
-(they are records, not inputs). On a cluster, build the environments where there is internet access (usually a
+The conda route works on 64-bit Linux with the same environment files. The lock files `environment-<arm>.lock.txt`
+are Windows-specific; `environment-<arm>.linux-64.lock.txt` record Linux environments in which the suites passed
+(records of tested environments, usable with `conda create --file`). On a cluster, build the environments where there is internet access (usually a
 login node) and run the arms in batch jobs on compute nodes, which often have none: ImProc downloads nothing at
 run time, and the Bio-Formats jar and the JVM come with `environment-lmproc.yml`.
 
 ```bash
 # once, on a node with internet access (micromamba shown; conda or mamba take the same arguments)
-git clone --branch v1.1.0 --depth 1 https://github.com/reillyperovich/ImProc.git <code-dir>/ImProc
+git clone --branch v1.2.0 --depth 1 https://github.com/reillyperovich/ImProc.git <code-dir>/ImProc
 cd <code-dir>/ImProc
 micromamba create -y -n lmproc -f environment-lmproc.yml
 micromamba create -y -n emproc -f environment-emproc.yml
@@ -278,7 +292,7 @@ python -m pip install build
 python -m build
 ```
 
-This writes `dist/improc_microscopy-1.1.0-py3-none-any.whl` and `dist/improc_microscopy-1.1.0.tar.gz`. The wheel
+This writes `dist/improc_microscopy-1.2.0-py3-none-any.whl` and `dist/improc_microscopy-1.2.0.tar.gz`. The wheel
 holds only `improc/`, `lmproc/` and `emproc/` (with the README files and the reference tables of `lmproc.qc`), and
 inside `improc/` a copy of `config/` (as `improc/_config/`) and of the Dragonfly export macro with its README (as
 `improc/_macros/`). The source archive also holds the licence and citation files, the documentation text, the conda environment files and the
