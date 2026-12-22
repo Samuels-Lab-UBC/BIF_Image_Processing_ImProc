@@ -15,7 +15,11 @@ Usage (repository root, any ImProc environment)
                                                 refused if the file exists or lies inside the code folder
     python -m improc verify <manifest or folder> [--include-superseded]
                                                 re-hash every file listed in a run manifest (or in every
-                                                improc_manifest.json below a folder) and report what differs
+                                                improc_manifest.json below a folder) and report what differs.
+                                                Folder: a file that only the manifest of an earlier run lists
+                                                (kept in _superseded/) is checked against the newest manifest
+                                                that lists it; --include-superseded checks every earlier
+                                                manifest in full instead
     python -m improc quickstart <new folder> [--arm auto|sem|lm] [--identical-bytes]
                                                 a first run on synthetic data, offline: build synthetic
                                                 inputs in the folder, convert them, verify them
@@ -36,8 +40,8 @@ Exit code
     provenance, templates: 0 done; 1 reset not confirmed; 2 wrong command line or a template copy refused
     (nothing written).
     verify: 0 every listed file of class "data" matches and no listed file is missing; 1 a data file differs
-    or a listed file is missing; 2 wrong command line, no manifest found, or a manifest that cannot be read or
-    lists no file.
+    or a listed file is missing; 2 wrong command line, no manifest found, or a manifest (current or, for a
+    folder, superseded) that cannot be read or lists no file.
     A file of class "run-record" (a log, a file with a clock time; docs/PROVENANCE.md) that differs is
     printed with its class and does not change the exit code.
     quickstart: 0 converted and verified; 1 a conversion or the verification failed; 2 wrong command line, a
@@ -51,8 +55,10 @@ Credit: Reilly J. Perovich, https://orcid.org/0009-0002-2767-9060
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -82,8 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     v = sub.add_parser("verify", help="check a delivered folder against its run manifests (re-hash every file)")
     v.add_argument("target", help="an improc_manifest.json, or a folder: every improc_manifest.json below it")
     v.add_argument("--include-superseded", action="store_true",
-                   help="also check the manifests of earlier runs kept in _superseded folders (a file that a "
-                        "later run replaced is then reported as changed, which is correct for that manifest)")
+                   help="check the manifests of earlier runs kept in _superseded folders in full (a file that a "
+                        "later run replaced is then reported as changed, which is correct for that manifest); "
+                        "without it, such a manifest is used only for the files that no newer manifest lists")
     pv.add_identical_bytes_argument(v, help=pv.IDENTICAL_BYTES_NO_EFFECT_HELP)
     q = sub.add_parser("quickstart", help="build synthetic inputs in a new folder, convert and verify them (offline)")
     q.add_argument("folder", help="a new or empty folder outside the code folder; everything is written there")
@@ -184,42 +191,161 @@ def reset(assume_yes: bool) -> int:
 
 def find_manifests(folder: Path, include_superseded: bool) -> tuple[list[Path], int]:
     """(manifests to check, number of superseded manifests left out) below `folder`, sorted by path.
-    A manifest under a `_superseded` folder belongs to an earlier run; it is checked only on request."""
+    A manifest under a `_superseded` folder belongs to an earlier run; it is checked in full only on request
+    (verify() uses it otherwise for the files that no newer manifest lists; earlier_entries)."""
     found = sorted(p for p in folder.rglob("*" + pv.MANIFEST_NAME) if p.is_file())
     old = [p for p in found if "_superseded" in p.relative_to(folder).parts]
     keep = found if include_superseded else [p for p in found if p not in old]
     return keep, (0 if include_superseded else len(old))
 
 
+_STAMP = re.compile(r"^(\d{8}T\d{6}Z)")
+_FAILED, _GOOD = ".FAILED.ome.tif", ".ome.tif"      # LmProc convert: a file that failed a check, and one that passed
+_EARLIEST = _dt.datetime.min.replace(tzinfo=_dt.timezone.utc)
+
+
+class UnreadableManifest(ValueError):
+    """A manifest that cannot be read, is not a manifest or lists no file: `.manifest` (path), `.reason`."""
+
+    def __init__(self, manifest: Path, reason: Exception):
+        super().__init__(f"{manifest}: {type(reason).__name__}: {reason}")
+        self.manifest, self.reason = manifest, reason
+
+
+def _path_key(base: Path, rel: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(os.path.join(str(base), rel))))
+
+
+def _utc(text, fmt: str | None = None):
+    """A UTC time read from `text` (ISO 8601, or `fmt`); None when it is not one."""
+    try:
+        t = _dt.datetime.strptime(text, fmt) if fmt else _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return t.replace(tzinfo=_dt.timezone.utc) if t.tzinfo is None else t.astimezone(_dt.timezone.utc)
+
+
+def _superseded_times(manifest: Path, doc: dict) -> tuple:
+    """(created_utc of the run of a superseded manifest, the UTC stamp in its file or folder name); None where
+    absent. Manifests of 1.0.0 to 1.1.0 have no "run" block and hold created_utc in "record"."""
+    created = None
+    for block in ("run", "record"):
+        if created is None and isinstance(doc.get(block), dict):
+            created = _utc(doc[block].get("created_utc"))
+    stamp = None
+    for name in (manifest.name, manifest.parent.name):
+        found = _STAMP.match(name)
+        if found:
+            stamp = _utc(found.group(1), "%Y%m%dT%H%M%SZ")
+            break
+    return created, stamp
+
+
+def earlier_entries(current: list[Path], superseded: list[Path]) -> dict:
+    """{superseded manifest: its entries that no newer manifest lists}, for the default check of a folder.
+
+    Every listed path is resolved against improc.provenance.manifest_base() of its manifest. A path listed by a
+    current manifest belongs to that manifest. Of the superseded manifests, the newest that lists a path supplies
+    it, whichever output folder it lies in (nested output folders can both list a file): by the created_utc of
+    their runs when every one of them has it, otherwise by the UTC stamp in the file or folder name (the time it
+    was moved or copied aside, later for a later run); the other of the two times, then the file time and the
+    name, decide between equal values.
+
+    One file is replaced by a file of another name: LmProc `convert` writes a series that fails a check as
+    tif/<base>.FAILED.ome.tif, and the run that converts it again moves that file to `_superseded/`. It is left
+    out like every other replaced file when all of this holds: it is gone from its place; its own manifest shows
+    that it is the failed conversion of <base> (it lists the record meta/<base>.conversion.json and none for
+    "<base>.FAILED", which a source of that name would have); and a NEWER manifest lists tif/<base>.ome.tif, which
+    is then checked against its own entry. In every other case the entry is returned, so a file that nothing
+    replaced is still found missing.
+
+    Raises UnreadableManifest for a manifest that cannot be read, is not a manifest or lists no file."""
+    taken = set()
+    old = []
+    for m in [*current, *superseded]:
+        try:
+            doc, files = pv.manifest_entries(m)
+            for e in files:
+                e["path"], e["size"], e["sha256"]          # an entry without them: before anything is printed
+            base = pv.manifest_base(m)
+            keyed = [(_path_key(base, e["path"]), e) for e in files]      # a path that is no text: refused here too
+            if m in current:
+                taken.update(key for key, _ in keyed)
+            else:
+                old.append((m, base, keyed, *_superseded_times(m, doc)))
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            raise UnreadableManifest(m, err) from err
+    by_created = all(created is not None for *_, created, _ in old)
+
+    def age(item):
+        m, _, _, created, stamp = item
+        first, second = (created, stamp) if by_created else (stamp or created, created)
+        return (first or _EARLIEST, second or _EARLIEST, m.stat().st_mtime_ns, m.as_posix())
+
+    def replaced(base, rel, listed) -> bool:
+        """Whether `rel` is a failed conversion that is gone and whose good file a newer manifest lists (see
+        above). `listed`: the keys of all files of its own manifest."""
+        if not rel.endswith(_FAILED) or os.path.lexists(os.path.join(str(base), rel)):
+            return False
+        stem = rel[:-len(_FAILED)]                                          # <folder>/tif/<base>
+        folder, name = os.path.split(stem)
+        record = os.path.join(os.path.dirname(folder), "meta", name)       # <folder>/meta/<base>
+        return (_path_key(base, stem + _GOOD) in taken
+                and _path_key(base, record + ".conversion.json") in listed
+                and _path_key(base, record + ".FAILED.conversion.json") not in listed)
+
+    out = {m: [] for m in superseded}
+    for m, base, keyed, _, _ in sorted(old, key=age, reverse=True):          # `taken`: what newer manifests list
+        listed = {key for key, _ in keyed}
+        out[m] = [e for key, e in keyed if key not in taken and not replaced(base, e["path"], listed)]
+        taken |= listed
+    return out
+
+
 def verify(args) -> int:
     """`python -m improc verify`: 0 all data files match and none is missing; 1 a difference; 2 nothing to check
-    (no manifest, or a manifest that lists no file) or an unreadable manifest. One line per file that differs, then a summary. Paths are printed relative to the
-    folder given (or to the manifest's folder), so the output can be shared without the account name."""
+    (no manifest, or a manifest that lists no file) or an unreadable manifest. One line per file that differs,
+    then a summary. Paths are printed relative to the folder given (or to the manifest's folder), so the output
+    can be shared without the account name.
+
+    A folder without --include-superseded: every current manifest is checked in full, and a file that only
+    manifests of earlier runs list (kept in `_superseded` folders) is checked once, as it lies in the output
+    folder, against the newest of them that lists it; a failed conversion that a later run replaced by a good one
+    is not looked for (earlier_entries). With --include-superseded every manifest
+    is checked in full instead, so a file that a later run replaced is reported for the earlier manifest."""
     target = Path(args.target)
+    earlier: dict = {}
     if target.is_dir():
         manifests, left_out = find_manifests(target, args.include_superseded)
         shown_base = target
-        if not manifests:
-            print(f"python -m improc verify: no {pv.MANIFEST_NAME} below {display_path(target)}"
-                  + (f" ({left_out} superseded manifest(s) left out; add --include-superseded)" if left_out else ""),
-                  file=sys.stderr)
+        if left_out:
+            old = [m for m in find_manifests(target, True)[0] if m not in manifests]
+            try:
+                earlier = earlier_entries(manifests, old)
+            except UnreadableManifest as err:
+                print(f"python -m improc verify: cannot read {display_path(err.manifest)}: "
+                      f"{type(err.reason).__name__}: {err.reason}", file=sys.stderr)
+                return 2
+            earlier = {m: files for m, files in earlier.items() if files}
+            left_out -= len(earlier)
+        if not manifests and not earlier:
+            print(f"python -m improc verify: no {pv.MANIFEST_NAME} below {display_path(target)}", file=sys.stderr)
             return 2
     elif target.is_file():
         manifests, left_out, shown_base = [target], 0, target.parent
     else:
         print(f"python -m improc verify: {display_path(target)} does not exist", file=sys.stderr)
         return 2
-    counts = {"files": 0, "data_bad": 0, "record_changed": 0, "missing": 0}
-    for m in manifests:
-        try:
-            rows = pv.check_manifest(m)
-        except (OSError, ValueError, KeyError, TypeError) as err:
-            print(f"python -m improc verify: cannot read {display_path(m)}: {type(err).__name__}: {err}",
-                  file=sys.stderr)
-            return 2
-        rel_m = m.relative_to(shown_base).as_posix() if m.is_relative_to(shown_base) else m.name
-        print(f"manifest {rel_m}: {len(rows)} files "
-              f"({sum(r['class'] == pv.DATA for r in rows)} data, {sum(r['class'] == pv.RUN_RECORD for r in rows)} run-record)")
+    counts = {"files": 0, "data_bad": 0, "record_changed": 0, "missing": 0, "earlier": 0}
+
+    def shown(m: Path) -> str:
+        return m.relative_to(shown_base).as_posix() if m.is_relative_to(shown_base) else m.name
+
+    def classes(rows) -> str:
+        return (f"({sum(r['class'] == pv.DATA for r in rows)} data, "
+                f"{sum(r['class'] == pv.RUN_RECORD for r in rows)} run-record)")
+
+    def report(rows) -> None:
         for r in rows:
             counts["files"] += 1
             if r["status"] == "same":
@@ -233,9 +359,34 @@ def verify(args) -> int:
             else:
                 counts["data_bad"] += 1
                 print(f"  CHANGED  {r['class']:<10s} {r['path']}")
+
+    for m in manifests:
+        try:
+            rows = pv.check_manifest(m)
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            print(f"python -m improc verify: cannot read {display_path(m)}: {type(err).__name__}: {err}",
+                  file=sys.stderr)
+            return 2
+        print(f"manifest {shown(m)}: {len(rows)} files {classes(rows)}")
+        report(rows)
+    for m in sorted(earlier):
+        base = pv.manifest_base(m)
+        try:
+            listed = len(pv.manifest_entries(m)[1])
+            rows = [pv.check_entry(base / e["path"], e) for e in earlier[m]]   # the file in the output folder
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            print(f"python -m improc verify: cannot read {display_path(m)}: {type(err).__name__}: {err}",
+                  file=sys.stderr)
+            return 2
+        print(f"manifest {shown(m)}: {len(rows)} of {listed} files checked (listed in no newer manifest) "
+              f"{classes(rows)}")
+        counts["earlier"] += len(rows)
+        report(rows)
     bad = counts["data_bad"] + counts["missing"]
-    print(f"verify: {len(manifests)} manifest(s), {counts['files']} files; {counts['data_bad']} data file(s) changed, "
+    print(f"verify: {len(manifests) + len(earlier)} manifest(s), {counts['files']} files; "
+          f"{counts['data_bad']} data file(s) changed, "
           f"{counts['missing']} missing; {counts['record_changed']} run-record file(s) changed (not counted)"
+          + (f"; {counts['earlier']} file(s) checked against an earlier run's manifest" if counts["earlier"] else "")
           + (f"; {left_out} superseded manifest(s) not checked (--include-superseded)" if left_out else "")
           + (": OK" if not bad else ": DIFFERENCES FOUND"))
     return 1 if bad else 0

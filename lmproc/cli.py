@@ -12,6 +12,7 @@ lmproc.cli - run the pipeline.
     python -m lmproc ... --match-base "<regex>$"   # only series whose output base name matches (regex)
     python -m lmproc ... --limit 3              # first N series (smoke test)
     python -m lmproc ... --force                # redo series already verified
+    python -m lmproc ... --jobs 2               # convert: 2 source files at a time, each in its own process
     python -m lmproc ... --steps analyse        # per-micrograph analysis figures (lmproc/analysis.py,
                                                 # spectral.py, flim.py; config/lmproc/blocks/analysis.yaml)
                                                 # + one combined PDF per micrograph (lmproc/combine.py)
@@ -24,8 +25,15 @@ lmproc.cli - run the pipeline.
                                                 # vendor source (lmproc/verify_cli.py; exit code 0 verified,
                                                 # 1 not verified, 2 wrong input or refused layout)
 
-Re-running is safe and resumes: a series whose verified OME-TIFF exists (same
-size as recorded in its conversion.json) is skipped unless --force; 'analyse'
+Re-running is safe and resumes: a series whose verified OME-TIFF exists unchanged
+(same size and same SHA-256 as recorded in its conversion.json; the file is read
+once for this) is skipped unless --force. An output that differs from its record
+is named in the log ("NOT ACCEPTED AS DONE") and converted again; the present
+file is moved to _superseded/. A record written by 1.2.0 or earlier holds no
+SHA-256: its series is taken as done only when the run manifest of the run that
+converted it lists the record and the size and SHA-256 that the file has now
+("ACCEPTED AS DONE"; the SHA-256 is then written into the record), otherwise it
+is converted again. 'analyse'
 skips a series whose <base>__analysis.json records status ok for the same
 OME-TIFF (bytes + plane SHA-256 digest) unless --force.
 Everything printed is also appended to <work_dir>/run.log.
@@ -72,7 +80,78 @@ from .naming import OutputPathTooLong
 from improc import provenance as _prov   # disclosed provenance record manifest (docs/PROVENANCE.md)
 
 
-def collect_versions(repo_dir: str) -> dict:
+GIT_TIMEOUT_S = 20                               # each git call has its own limit
+GIT_CHECK_FOLDERS = ("lmproc", "config/lmproc")  # the folders whose local changes mark the commit as -dirty
+
+
+def _git(repo_dir: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", repo_dir, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+
+
+def git_commit_state(repo_dir: str, tree_lmproc: str | None = None) -> dict:
+    """The commit of the checkout and the outcome of the check for local changes in GIT_CHECK_FOLDERS.
+
+    Returns {"git_commit": <short id>, <short id>-dirty or None,
+             "git_check": "clean", "local changes" or "not checked: <reason>",
+             "log": one line for run.log when a commit was read and the check gave no answer, else None}.
+
+    A commit that was read is kept whatever the check does. The check takes no lock in the checkout: the tree
+    ids that git holds for the commit (object lookups) are compared with git_tree_sha() of the folders. Only
+    when they differ, or cannot be compared, git is asked with `git --no-optional-locks status`, which does
+    not write .git/index; it decides, so a file that git ignores is not a local change. A change of line
+    endings alone is not a local change either (git_tree_sha() reads text as LF).
+    tree_lmproc: git_tree_sha() of <repo_dir>/lmproc when the caller has computed it.
+    """
+    state = {"git_commit": None, "git_check": "not checked: no commit was read", "log": None}
+    try:
+        r = _git(repo_dir, "rev-parse", "--short", "HEAD")
+        commit = r.stdout.strip() if r.returncode == 0 else ""
+    except Exception as e:                        # no git, no answer in time
+        state["git_check"] = f"not checked: no commit was read ({type(e).__name__})"
+        return state
+    if not commit:                                # not a git checkout, or no commit yet
+        return state
+    state["git_commit"] = commit
+    try:
+        changed = _git_local_changes(repo_dir, tree_lmproc)
+    except subprocess.TimeoutExpired:
+        reason = f"did not answer within {GIT_TIMEOUT_S} s"
+    except Exception as e:
+        reason = f"failed ({type(e).__name__}: {e})".replace("\n", " ")[:200]
+    else:
+        state["git_check"] = "local changes" if changed else "clean"
+        if changed:
+            state["git_commit"] = commit + "-dirty"
+        return state
+    state["git_check"] = f"not checked: the check for local changes {reason}"
+    state["log"] = (f"git: the check for local changes {reason}; the commit is recorded as read ({commit}); "
+                    "git_tree_lmproc in run_config.used.yaml identifies the code")
+    return state
+
+
+def _git_local_changes(repo_dir: str, tree_lmproc: str | None = None) -> bool:
+    """True when GIT_CHECK_FOLDERS differ from the commit. Raises when git gives no answer."""
+    try:
+        r = _git(repo_dir, "rev-parse", *("HEAD:./" + f for f in GIT_CHECK_FOLDERS))
+        in_commit = r.stdout.split() if r.returncode == 0 else []
+        if len(in_commit) == len(GIT_CHECK_FOLDERS):
+            here = [tree_lmproc if f == "lmproc" and tree_lmproc else git_tree_sha(os.path.join(repo_dir, *f.split("/")))
+                    for f in GIT_CHECK_FOLDERS]
+            if here == in_commit:
+                return False
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception:                             # the comparison cannot be made: git decides below
+        pass
+    r = _git(repo_dir, "--no-optional-locks", "status", "--porcelain", "--", *GIT_CHECK_FOLDERS)
+    if r.returncode != 0:
+        raise RuntimeError(f"git status: exit code {r.returncode}: {r.stderr.strip()}")
+    return bool(r.stdout.strip())
+
+
+def collect_versions(repo_dir: str, git_state: dict | None = None) -> dict:
+    """Versions of the run. git_state: when given, it receives "git_check" and "log" of git_commit_state();
+    these are not part of the versions, which are written into outputs that must not vary between runs."""
     from .bf import bf_version
     v = {"lmproc": __version__, "python": sys.version.split()[0], **bf_version()}
     for mod, name in (("numpy", "numpy"), ("tifffile", "tifffile"), ("imagecodecs", "imagecodecs"),
@@ -88,21 +167,16 @@ def collect_versions(repo_dir: str) -> dict:
         v["java"] = str(java.lang.System.getProperty("java.version"))
     except Exception:
         pass
-    try:
-        v["git_commit"] = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"],
-                                         capture_output=True, text=True, timeout=20).stdout.strip() or None
-        dirty = subprocess.run(["git", "-C", repo_dir, "status", "--porcelain", "--", "lmproc",
-                                os.path.join("config", "lmproc")],
-                               capture_output=True, text=True, timeout=20).stdout.strip()
-        if dirty and v["git_commit"]:
-            v["git_commit"] += "-dirty"
-    except Exception:
-        v["git_commit"] = None
     # Content hash of the code, computed exactly as git computes a tree id
     # (text normalised to LF, as .gitattributes stores it). It equals
     # `git rev-parse <commit>:lmproc` for the commit holding this code, so a run
     # is tied to its code without needing a git checkout.
-    v["git_tree_lmproc"] = git_tree_sha(os.path.join(repo_dir, "lmproc"))
+    tree = git_tree_sha(os.path.join(repo_dir, "lmproc"))
+    state = git_commit_state(repo_dir, tree)
+    v["git_commit"] = state["git_commit"]
+    v["git_tree_lmproc"] = tree
+    if git_state is not None:
+        git_state.update(git_check=state["git_check"], log=state["log"])
     return v
 
 
@@ -158,6 +232,10 @@ def main(argv=None):
                          "selects single series inside a multi-series file such as a .lif")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--jobs", type=int, default=None,
+                    help="convert: number of worker processes, one source file each at a time (default: "
+                         "convert.jobs of the configuration, else 1 = no worker process); outputs, records and "
+                         "tables are the same for every value")
     ap.add_argument("--combine", action="store_true",
                     help="with --steps analyse: only (re)build the combined per-micrograph PDFs "
                          "<base>__analysis_ALL.pdf (no re-analysis); they are also built after every analyse run")
@@ -194,8 +272,8 @@ def main(argv=None):
         print(f"lmproc: cannot write run.log into work_dir: {e}", file=sys.stderr)
         return 2
 
-    def log(*x):
-        msg = f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] " + " ".join(str(i) for i in x)
+    def log(*x, at=None):                         # at: the time of a line made earlier in a worker process
+        msg = f"[{at or dt.datetime.now():%Y-%m-%d %H:%M:%S}] " + " ".join(str(i) for i in x)
         print(msg, flush=True)
         logf.write(msg + "\n")
         logf.flush()
@@ -204,9 +282,12 @@ def main(argv=None):
         archive_previous_tables(wd)
         from .bf import start_jvm
         start_jvm(cfg.get("jvm_heap", "1g"))
-        versions = collect_versions(repo)
+        git_state = {}
+        versions = collect_versions(repo, git_state)
         with open(os.path.join(wd, "run_config.used.yaml"), "w", encoding="utf8") as fh:
-            yaml.safe_dump({"config": cfg, "versions": versions, "argv": sys.argv}, fh, sort_keys=False)
+            yaml.safe_dump({"config": cfg, "versions": versions, "argv": sys.argv,
+                            "git_check": git_state.get("git_check", "not checked: no outcome was reported")},
+                           fh, sort_keys=False)
     except Exception as e:
         msg = f"lmproc: could not start, nothing was run: {type(e).__name__}: {e}".replace("\n", " ")[:500]
         print(msg, file=sys.stderr)
@@ -214,6 +295,8 @@ def main(argv=None):
         logf.close()
         return 2
     log("lmproc", versions.get("lmproc"), "git", versions.get("git_commit"), "Bio-Formats", versions.get("bioformats"))
+    if git_state.get("log"):
+        log(git_state["log"])
     log("identical bytes: " + ("on (--identical-bytes or IMPROC_IDENTICAL_BYTES=1): the record embedded in outputs "
                                "holds no run id or time"
                                if same_bytes else "off: the record embedded in outputs carries the run id and time"))
@@ -278,6 +361,14 @@ def check_selection(a) -> None:
                 raise ConfigError(f"{opt} {rx!r} is not a valid regular expression: {e}") from None
     if getattr(a, "limit", None) is not None and a.limit < 0:
         raise ConfigError(f"--limit {a.limit}: must be 0 (no limit) or a positive number of series")
+    if getattr(a, "jobs", None) is not None and a.jobs < 1:
+        raise ConfigError(f"--jobs {a.jobs}: must be 1 (no worker process) or a larger whole number")
+
+
+def convert_jobs(a, cfg: dict) -> int:
+    """Number of worker processes for convert: --jobs, else convert.jobs of the configuration, else 1."""
+    n = getattr(a, "jobs", None)
+    return int(n if n is not None else (cfg.get("convert") or {}).get("jobs", 1))
 
 
 # A template placeholder is a value that BEGINS with '<name>' ('<data-root>', '<output-root>/_pipeline').
@@ -326,6 +417,9 @@ def check_config(cfg: dict, repo: str, where: str = "configuration") -> dict:
     for key in ("work_dir", "output_root", "config_dir"):
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             problems.append(f"'{key}' is missing")
+    jobs = (cfg.get("convert") or {}).get("jobs", 1) if isinstance(cfg.get("convert"), (dict, type(None))) else 1
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
+        problems.append(f"'convert.jobs' is {jobs!r}; it must be 1 (no worker process) or a larger whole number")
     policy = (cfg.get("convert") or {}).get("on_pixel_size_mismatch", "refuse") \
         if isinstance(cfg.get("convert") or {}, dict) else None
     if policy not in PIXEL_SIZE_POLICIES:
@@ -444,13 +538,21 @@ def load_config(path: str, repo: str) -> dict:
     return check_config(cfg, repo, where=path)
 
 
+def _searches(values: pd.Series, rx: str) -> pd.Series:
+    """True where the case-insensitive regular expression `rx` is found in the value (re.search; a missing value
+    never matches). Used instead of Series.str.contains, which warns (pandas UserWarning "has match groups")
+    whenever the expression holds a group, such as '(a|b)'; the rows selected are the same."""
+    pattern = re.compile(rx, re.I)
+    return values.map(lambda v: isinstance(v, str) and pattern.search(v) is not None).astype(bool)
+
+
 def select_todo(todo: pd.DataFrame, match: str | None, match_base: str | None) -> pd.DataFrame:
     """--match (regex on source path) and --match-base (regex on out_base),
     both case-insensitive; both must hold when both are given."""
     if match:
-        todo = todo[todo.path.str.contains(match, flags=re.I, regex=True)]
+        todo = todo[_searches(todo.path, match)]
     if match_base:
-        todo = todo[todo.out_base.astype(str).str.contains(match_base, flags=re.I, regex=True)]
+        todo = todo[_searches(todo.out_base.astype(str), match_base)]
     return todo
 
 
@@ -505,47 +607,69 @@ def run_steps(a, cfg, wd, steps, versions, log):
         todo = attach_parents(todo, series)
 
     if "convert" in steps:
-        from .bf import Source
-        from .convert import already_done, convert_series, file_sha256
+        from . import jobs as _jobs
+        from .convert import second_decode_counts
+        from .jobs import convert_file, run_jobs
         hpath = os.path.join(wd, "source_hashes.csv")
         hashes = pd.read_csv(hpath) if os.path.exists(hpath) else pd.DataFrame(
             columns=["path", "bytes", "mtime", "sha256"])
         hcache = {(r.path, int(r.bytes), float(r.mtime)): r.sha256 for r in hashes.itertuples()}
-        n_ok = n_fail = n_skip = 0
+        second = []                # second decode of every series that is ok or already done, one status each
         t0 = time.time()
-        for path, g in todo.groupby("path", sort=False):
-            rows = [r for r in g.to_dict("records") if a.force or not already_done(r)]
-            n_skip += len(g) - len(rows)
-            if not rows:
-                continue
-            try:
-                with Source(path) as src:
-                    used = src.used_files()
-                    sh = {}
-                    for f in used:
-                        st = os.stat(f)
-                        k = (f, st.st_size, st.st_mtime)
-                        if k not in hcache:
-                            hcache[k] = file_sha256(f)
-                            pd.DataFrame([dict(path=f, bytes=st.st_size, mtime=st.st_mtime, sha256=hcache[k])]).to_csv(
-                                hpath, mode="a", header=not os.path.exists(hpath), index=False)
-                        sh[f] = hcache[k]
-                    for r in rows:
-                        try:
-                            rep = convert_series(src, r, cfg, sh, versions)
-                            ok = rep["status"] == "ok"
-                            n_ok += ok
-                            n_fail += not ok
-                            log(f"{'OK  ' if ok else 'FAIL'} {r['out_folder']}/{r['out_base']}  "
-                                f"{rep['uncompressed_bytes'] / 1e6:.0f}->{rep['output_bytes'] / 1e6:.0f} MB  "
-                                f"{rep['seconds']['total']:.0f}s")
-                        except Exception as e:
-                            n_fail += 1
-                            log(f"ERROR {r['out_base']}: {e!r}"[:500])
-            except Exception as e:
-                n_fail += len(rows)
-                log(f"ERROR opening {path}: {e!r}"[:500])
-        log(f"convert: ok {n_ok}, failed {n_fail}, already done {n_skip}, {time.time() - t0:.0f}s")
+        files = [(path, g.to_dict("records")) for path, g in todo.groupby("path", sort=False)]
+        counts = dict(ok=0, fail=0, skip=0, retried=0)
+        hash_rows = set(hcache)                   # the rows that source_hashes.csv holds
+
+        def apply(i, event, tag=""):
+            """The effect of one event of source file i (lmproc/jobs.py); only this process writes shared files."""
+            kind = event[0]
+            if kind == "log":
+                log(tag + event[2], **({"at": event[1]} if tag else {}))
+            elif kind == "second":
+                second.append(event[1])
+            elif kind == "hash":
+                row = event[1]
+                k = (row["path"], row["bytes"], row["mtime"])
+                if k in hash_rows:
+                    return                        # two workers hashed the same file: one row, as with one job
+                hash_rows.add(k)
+                hcache[k] = row["sha256"]
+                pd.DataFrame([row]).to_csv(hpath, mode="a", header=not os.path.exists(hpath), index=False)
+            elif kind in ("ok", "retried"):
+                counts[kind] += 1
+            else:
+                counts[kind] += event[1]
+
+        n_jobs = min(convert_jobs(a, cfg), len(files))
+        if n_jobs <= 1:
+            for i, (path, records) in enumerate(files):
+                convert_file(path, records, a.force, cfg, versions, hcache, lambda *e, _i=i: apply(_i, e))
+        else:
+            threads = int((cfg.get("tiff") or {}).get("threads", 8))
+            cores = os.cpu_count() or 1
+            log(f"convert: {len(files)} source files in {n_jobs} worker processes, each with its own Java virtual "
+                f"machine (heap {cfg.get('jvm_heap', '1g')}); the lines of a file carry [file n/{len(files)}] and "
+                "are written in the order of the catalogue, a file's lines when every file before it is finished")
+            if n_jobs * threads > cores:
+                log(f"convert: note: {n_jobs} jobs x tiff.threads {threads} is more than the {cores} logical "
+                    "processors of this computer; the outputs do not depend on it, a lower tiff.threads may be "
+                    "as fast")
+            announced = set()
+
+            def apply_tagged(i, event):
+                tag = f"[file {i + 1}/{len(files)}] "
+                if i not in announced:
+                    announced.add(i)
+                    log(tag + f"{files[i][0]}: {len(files[i][1])} series")
+                apply(i, event, tag)
+
+            run_jobs(files, n_jobs, a.force, cfg, versions, hcache, apply_tagged, init=_jobs.worker_init)
+        n_ok, n_fail, n_skip = counts["ok"], counts["fail"], counts["skip"]
+        # the series that passed only when they were converted once more are named (lmproc/jobs.py)
+        after_retry = f" ({counts['retried']} after a retry for Java heap)" if counts["retried"] else ""
+        log(f"convert: ok {n_ok}{after_retry}, failed {n_fail}, already done {n_skip}, {time.time() - t0:.0f}s")
+        # "ok" and "already done" include series with no independent second decode; they are counted here
+        log(f"convert: second decode of the {len(second)} series ok or already done: {second_decode_counts(second)}")
         failed["convert"] = n_fail
 
     if "render" in steps:
@@ -623,8 +747,9 @@ def run_steps(a, cfg, wd, steps, versions, log):
     if "report" in steps:
         from .report import build_reports
         s = build_reports(cfg, versions, log=log)
-        log("summary:", json.dumps({k: s[k] for k in ("series_converted_ok", "series_failed", "series_not_run",
-                                                      "ome_tiff_GB", "png_files")}))
+        log("summary:", json.dumps({k: s[k] for k in ("series_converted_ok", "second_decode_of_series_converted_ok",
+                                                      "series_failed", "series_not_run", "ome_tiff_GB", "png_files")
+                                    if k in s}))
         failed["report"] = int(s.get("series_failed") or 0)    # the report itself counts failed series
     return failed
 

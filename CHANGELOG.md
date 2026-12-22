@@ -3,6 +3,399 @@
 All notable changes to ImProc are recorded here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.3.0 - 2026-12-22
+
+LmProc `convert` can work on several source files at a time (`--jobs`), a re-run checks the content of every output
+that it takes as done, and Java and Bio-Formats come only from the environment that runs ImProc. The pinned
+environments and lock files are those of 1.2.0. No setting of 1.2.0 was removed or renamed, and the one new setting,
+`convert.jobs`, has the default 1, so a configuration file of 1.2.0 is accepted as it is.
+
+Upgrading from 1.2.0: [docs/UPGRADING.md](docs/UPGRADING.md) lists every change below that alters the result, the
+exit code or an output name of a run that worked with 1.2.0, with what you see and what to do. Open and closed known
+issues: [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+
+### Added
+- **LmProc `convert` can run source files in separate worker processes** (`--jobs N`, or `convert.jobs: N` in the
+  configuration; default 1). With the default nothing changes: no process is started and the outputs, the records and
+  `run.log` are as before. With N above 1, up to N source files are converted at a time, each in a worker process
+  that has its own Java virtual machine and runs every check of the conversion (new module `lmproc/jobs.py`; the
+  run with one job goes through the same function, `convert_file`). Only the process that was started writes
+  `run.log`, `source_hashes.csv` and the manifests; it applies what the workers send in the order of the catalogue,
+  so the counts, the rows and the order of the log lines do not depend on which worker finishes first. Every line of
+  a file carries `[file i/n]` in `run.log`; the lines of a later file appear when the files before it are finished.
+  A source file that reads the outputs of another one (a projection made by the acquisition software) waits for it.
+  A worker process that ends without reporting fails the unreported series of its own file only: `run.log` names
+  the process, its exit code and the file, the other files go on, the exit code is 1, and the next run converts what
+  is missing (resume by `output_sha256` as before). A `--jobs` or `convert.jobs` below 1 is refused with exit
+  code 2. The SHA-256 that a worker computed of an output it wrote is handed to the process that writes the
+  manifest (`improc.provenance.hand_over_digests`, `take_digests`) and used there only for the same run and only
+  while the file still has the size, the times and the file identity it had when it was hashed; otherwise the
+  manifest reads the file, as before. Each job costs about the memory of one run with one job; measured times and
+  memory, and the limits (known issue 42), are in section 3.2 of `docs/lmproc/WORKFLOW.md`. Tests:
+  `tests/lmproc/test_convert_jobs.py` (15 tests) and `tests/improc/test_provenance.py` (6 tests).
+- **`python -m lmproc.tools.qa_full_run` takes `--match`, `--match-base` and `--limit`** (known issue 37), which select
+  series exactly as on `python -m lmproc` (the same function, `lmproc.cli.select_todo`, then the first N, on the same catalogue).
+  Up to 1.2.0 it always checked every series that the catalogue had to convert, so after a run limited with these
+  options it ended with exit code 1 and called the series the run had not selected "NOT ok". Given the run's
+  options it now checks only the series the run selected, and limits the scale-bar and FLIM tables to them; without
+  them it checks every series, as before, and its message now says how many of the series not ok were not run (no
+  conversion record) and that the run's options can be given. `qa_summary.json` gains `scope` (the three options),
+  `series_in_catalogue_to_convert` and `conversion_not_run`; `series_to_convert` counts the series in the scope.
+  An invalid expression or a negative `--limit` is refused with exit code 2, as on `python -m lmproc`, and a scope
+  that holds no series ends with exit code 1 and "NOT VERIFIED: ... nothing was checked" (a catalogue without series
+  to convert stopped it with a traceback before). It reads the catalogue as the run does, with text columns as text. Tests:
+  `tests/lmproc/test_failed_conversions.py` (`TestQaScope`, 5 tests; 4 fail with the code of 1.2.0, the fifth
+  passed there only because the options did not exist).
+- `improc.version`, `lmproc.version` and `emproc.version`, the same text as `__version__`:
+  `python -c "import improc; print(improc.version)"` now prints the version instead of stopping with
+  `AttributeError`. The line of `docs/INSTALL.md` ("Check the installation"), which prints `__version__` of the
+  three packages, is unchanged. Test: `tests/improc/test_version.py`.
+- Zenodo DOI of version 1.2.0, [10.5281/zenodo.25260313](https://doi.org/10.5281/zenodo.25260313), listed under `identifiers` in
+  `CITATION.cff`, in `README.md` "How to cite" and in `NOTICE`. `NOTICE` now gives version 1.2.0 in its citation
+  (it still named 1.1.0).
+
+### Changed
+- `KNOWN_ISSUES.md`: entries 32, 36 to 41, 43 and 44 are closed in this release, entry 45 in part. Entries 49 to 53
+  are new: a re-run converts the series of 1.0.0 to 1.1.0 again, two faults of `qa_full_run`, two small points of
+  `convert`, tables that keep the status `ok` for a changed output whose new conversion fails, and a source named
+  `<name>.FAILED` that can lose its OME-TIFF (also in 1.2.0). Entries 46 and 48 are new, and both are also in 1.2.0: a source without one readable file ends `catalog` in a traceback (exit
+  code 1), and the methods paragraph names the versions of the report run, not of the conversion. Entry 47 is new and
+  closed in this release: `report` named fixed microscopes. `docs/UPGRADING.md` has a section "From 1.2.0 to 1.3.0"; the entries for 1.1.0 keep their numbers.
+- **LmProc `convert` and `report` count the series that no second decoder compared** (known issue 40). A second
+  decoder independent of Bio-Formats exists for `.lif` and `.nd2` only, and `second_decoder.enabled: false`
+  switches it off; a series of any other kind is recorded with `second_decoder.status` "not compared" and passes
+  when every other check passes. That is unchanged, and so are the series that pass and the exit code. Up to
+  1.2.0 the counts did not tell the two apart: `convert: ok N` and `series_converted_ok` held both. Now
+  `run.log` has a second line after `convert: ok ..., failed ..., already done ...`:
+  `convert: second decode of the N series ok or already done: compared and equal A, not compared B` (and
+  `not recorded C` for records that hold no second-decode entry; a series already done is counted from its
+  `conversion.json`); `reports/summary.json` and the `summary:` line of `run.log` gain
+  `second_decode_of_series_converted_ok` (`identical`, `not_compared`, `not_recorded`); and
+  `reports/conversion_log.csv` gains the column `second_decoder` (`identical`, `MISMATCH`, `not compared`,
+  `not recorded`; empty for a series not run). Tests: `tests/lmproc/test_core_failure_reporting.py`
+  (`TestSecondDecodeCounted`, 4 tests, and `TestReport`).
+- LmProc documents: `lmproc/README.md` ("Run", step 2) states the values that `organism_confirmed` in
+  `sessions.csv` takes (a two-letter organism code, the first letter a capital: a code of `naming.organisms`, `Xx`
+  for none or an unknown organism, `Mx` for more than one; any text other than an empty cell confirms the row and
+  is used in the folder name as written, so letters only), and a new step 5 says which folder to give
+  `python -m improc verify` after a run: `output_root`, which also covers `work_dir` when it lies inside
+  `output_root` as in the template, and each of `work_dir` and `analysis.output_root` that lies elsewhere. The
+  template `config/lmproc/pipeline.example.yaml` no longer says that "output_root is always excluded as well",
+  which read as if the output could be placed inside a source folder; it now says that `output_root` must lie
+  outside every source folder, that the command line refuses it there with exit code 2 ("outputs must not be
+  written into a source folder"), and that the scan never enters it. The same points are in `RUNNING.md` and
+  `docs/lmproc/WORKFLOW.md` (sections 3.1, 3.6 and "Output folder names"). `emproc/README.md` no longer gives the
+  version as 1.1.0.
+- `README.md` shows one DOI badge, that of the all-versions DOI
+  [10.5281/zenodo.24947971](https://doi.org/10.5281/zenodo.24947971), which always opens the latest version; the
+  second badge, of version 1.0.0, is removed.
+- `README.md` "Installing" gives each way to install, side by side: from PyPI with pip (`improc-microscopy`, with
+  the line that installs exactly one version, and the conda line that adds Java and Bio-Formats for LmProc), from a
+  clone with the pinned conda environments, and from conda-forge, which is marked as submitted and not yet
+  available; and how to check an installation. "Systems and versions tested" names the second decode of Nikon
+  `.nd2` files by `nd2`; "Running on your own files" says how the commands run after a pip installation; "Layout"
+  lists `pyproject.toml`, `docs/INSTALL.md`, the workflows and the Linux lock files.
+- LmProc `convert` writes `meta/<base>.proj.npz` while the OME-TIFF is checked, in a thread of its own
+  (`lmproc.convert.BackgroundSave`), and no longer after the checks; compressing the projections took a large part
+  of the time of a large series. No check is removed or changed. The file is the one that was written before: the
+  same call with the same arrays, which nothing changes once the last plane is read. It is written to
+  `tif/_staging/` and moved to `meta/` after the checks, at the place where it was written before. A `proj.npz`
+  that cannot be written stops the series with the same error as before; the difference is that the error now
+  comes before the OME-TIFF is moved out of `_staging`, so no OME-TIFF without a record is left under its final
+  name and an earlier conversion of the series stays as it was. The time saved is at most the time of the checks
+  of the same series; the next series does not start before the file is written. Tests:
+  `tests/lmproc/test_core_failure_reporting.py` (`TestProjectionWrittenDuringTheChecks`, 4 tests).
+- LmProc `convert` serialises the OME-XML of the reader once per source file (`lmproc.convert.source_ome_xml`)
+  and no longer once per series. The reader fills its metadata store when the file is opened and nothing writes to
+  it afterwards; on 12 public sample files the text was the same for the series of a file (the first six series
+  of each file were compared, after planes and metadata had been read in between). Each series still parses a
+  copy of its own, so the OME-XML written into each OME-TIFF is unchanged. **The two schema validations
+  per series are both kept**, because they are of two different documents: the first is of the OME-XML with its
+  TiffData entries, the second of the same document after the provenance annotation is added, which is the text
+  that the file holds. Tests: `tests/lmproc/test_core_failure_reporting.py` (`TestSourceOmeXmlSerialisedOnce`,
+  2 tests).
+- The run manifest no longer reads a second time an OME-TIFF that LmProc `convert` hashed in the same run.
+  `conversion.json` holds the SHA-256 of the output, taken directly after the checks; the manifest written at the
+  end of the run hashed the same file again. The digest is now computed by
+  `improc.provenance.file_sha256_remembered`, which keeps it in the process together with the size, the
+  modification time, the change time (on Windows the creation time) and the file number of the file, and
+  `write_manifest` uses it only while the file still has all of these; in every other case, and for every other
+  file, the manifest hashes the file as before. A digest is kept only when it was computed from the file in the
+  same run (`start_run` drops all of them); one that was read from a record, as in the check of a re-run, is
+  never used. A file that changes while it is hashed is not kept. What this rests on: a change of the file after
+  the hash that leaves size, both times and file number as they were is not seen by the manifest, which then
+  lists the digest of the file as it was verified, so `python -m improc verify` reports that file as changed.
+  The manifest's content is unchanged. Document: `docs/PROVENANCE.md`. Tests: `tests/improc/test_provenance.py`
+  (`TestManifestDigestOfThisRun`, 6 tests), `tests/lmproc/test_core_failure_reporting.py` (3 tests in
+  `TestResumeChecksTheOutput`).
+
+### Fixed
+- **`python -m improc verify <folder>` checks every output that the manifests of the folder describe** (known
+  issue 43). A run lists in `improc_manifest.json` only the files it created or changed and moves the previous
+  manifest to `_superseded/`; `verify` checked the current manifests only. After a run that rewrote only some
+  outputs (an LmProc `convert` re-run with series "already done", or one that only wrote the SHA-256 into records
+  of 1.2.0), the outputs of the earlier run were not checked and the command printed "OK" with exit code 0, also
+  when one of them had changed. Given a folder, without `--include-superseded`, each file that any manifest below
+  the folder lists is now checked once, against the newest manifest that lists it (`improc.cli.earlier_entries`):
+  a current manifest is newer than every superseded one; the superseded manifests are ordered by the start of their
+  runs, or, if one of them does not hold it, by the UTC time in the file or folder name. Paths are
+  resolved against the output folder of their manifest (`improc.provenance.manifest_base`), so nested output
+  folders do not mix. A file whose newest entry is in a superseded manifest is checked as it lies in the folder,
+  never against an archived copy in `_superseded/<UTC time>/`, with the class of that entry. A file that a later
+  run replaced, and lists, is checked against the later manifest only. So is a series that failed a check in one run
+  and was converted by a later one: `<base>.FAILED.ome.tif`, which the later run moved aside, is not reported as
+  missing when a newer manifest lists `<base>.ome.tif`. What the command prints, changed:
+  - each superseded manifest that supplied a file has a line `manifest <path>: N of M files checked (listed in no
+    newer manifest) (x data, y run-record)`, followed by its differences;
+  - the summary counts these manifests and files and, when there are any, gains the clause `; K file(s) checked
+    against an earlier run's manifest`;
+  - `N superseded manifest(s) not checked (--include-superseded)` counts only the superseded manifests that
+    supplied no file;
+  - a superseded manifest that cannot be read, or lists no file, ends the command with exit code 2, as a current
+    one does (up to 1.2.0 it was not opened without `--include-superseded`);
+  - a folder that holds superseded manifests only is checked (up to 1.2.0: exit code 2, "no improc_manifest.json
+    below ... (N superseded manifest(s) left out; add --include-superseded)").
+
+  Unchanged: the exit codes, `--include-superseded` (every manifest in full, in its own right), a manifest file
+  given directly, and everything a run writes (the manifest format and the files it lists), so folders written by
+  1.2.0 are covered. `improc.provenance.check_manifest` is now made of `manifest_entries` and `check_entry`, with
+  the same result. Tests: `tests/improc/test_run_record.py` (`TestVerifyCommand`, 15 new tests) and `tests/lmproc/test_core_failure_reporting.py`
+  (`test_after_the_rerun_improc_verify_still_checks_the_output`).
+- **LmProc `convert`: a re-run takes a series as done only when the OME-TIFF has the SHA-256 that its record holds**
+  (known issue 38). Up to 1.2.0 a re-run compared only the size of the output with `output_bytes` in
+  `conversion.json`: an OME-TIFF in which one byte had changed without a change of size was counted under
+  "already done" and the run ended with exit code 0. `conversion.json` now holds `output_sha256`, the SHA-256 of
+  the output as the conversion left it (also for a `.FAILED.ome.tif`), and a re-run reads the file and compares
+  size and SHA-256 (`lmproc.convert.resume_state`). An output that differs from its record is named in the log
+  ("NOT ACCEPTED AS DONE <folder>/<base>: the output is not the file that was verified: ..."), converted and
+  verified again, and the changed file and its sidecars are moved to `_superseded/`. **A record written by 1.2.0
+  or earlier holds no SHA-256, so its size alone never makes its output done.** Such a series is taken as done
+  only on the evidence of the run manifest of the run that converted it (`lmproc.convert.manifest_evidence`):
+  `improc_manifest.json` of `output_root`, or one kept in its `_superseded/` folder, counts when it lists the
+  `conversion.json` with the SHA-256 that the record file has now, its run started no later than the conversion
+  (`created_utc` of the run against `converted_utc` of the record), and it lists the OME-TIFF with a size and a
+  SHA-256. The output is read and compared with these. On a match the SHA-256 is written into the record
+  (`output_sha256`, and `output_sha256_from` naming the manifest and its run; the record as it was is moved to
+  `_superseded/`), the log says "ACCEPTED AS DONE <folder>/<base>: ...", and later re-runs use the record alone.
+  On a difference the series is converted again as a changed output. The manifest of a later run is refused,
+  because 1.2.0 took a series as done by size and such a manifest can list a file that had already changed. With
+  no such manifest (it was deleted, the outputs were moved without it, the record was edited, or it was written by
+  1.0.0 to 1.1.0: known issue 49) the log says so
+  and the series is converted again, the present file moved to `_superseded/`: there is then no digest from the
+  time of the verification to compare with, so accepting the file would repeat the fault. What the manifest
+  cannot show: a change between the checks of a series and the end of that same run, when the manifest was
+  written (a record of this version takes the digest directly after the checks), and it relies on the clock of
+  the computer not having been set back during that run. The cost: every re-run reads each output once; each
+  conversion reads its output once more to record the digest. The converted files are unchanged. `--force`
+  converts without the check, as before. Documents: `lmproc/README.md`, `docs/lmproc/WORKFLOW.md` ("Re-run"),
+  `KNOWN_ISSUES.md`, the help text of `python -m lmproc`. Tests:
+  `tests/lmproc/test_core_failure_reporting.py` (`TestResumeChecksTheOutput`, 9 tests; 7 fail with the code of
+  1.2.0, the other two are the unchanged skip and the failed record; `TestRecordWithoutDigestAndRunManifest`,
+  9 tests).
+- **LmProc `convert` writes `conversion.json` whole, and an earlier record never describes a newer OME-TIFF**
+  (known issue 39). Up to 1.2.0 the record was written straight to its name, so a run that stopped during the
+  write (a full disk, a stop of the process) left a part of a record there; and when a series was converted again
+  (`--force`, or an output that a re-run did not accept), the new OME-TIFF took its name while the record of the
+  earlier conversion was still in place, so a run that stopped between the two steps left a new file beside a
+  record of status `ok` that described the old one. Now `conversion.json` and `original_metadata.json` are
+  written to a temporary file in the same folder (`.<name>.<random>.tmp`, which run manifests do not list),
+  flushed to disk and renamed in one step (`lmproc.convert.write_json_atomic`), and the earlier record is moved
+  to `meta/_superseded/` before the new OME-TIFF takes its name. A run that stops in between leaves an OME-TIFF
+  without a record, which a re-run converts again ("no conversion record"), as it did for a first conversion that
+  stopped there. The bytes of the two files are unchanged. Tests: `tests/lmproc/test_core_failure_reporting.py`
+  (`TestRecordWrittenWhole`, 3 tests; 2 fail with the code before, the third states that the bytes are those
+  of a plain `json.dump`).
+- **`--match` or `--match-base` with a group in the expression** (such as `"(a|b)"`) no longer prints the pandas
+  warning "This pattern is interpreted as a regular expression, and has match groups". The selection now uses
+  Python's `re.search` on each path or base name instead of `Series.str.contains`, which gave that warning for every
+  expression with a group; the rows selected are the same (case-insensitive, as before). Test:
+  `tests/lmproc/test_analysis.py` (`TestSelectTodo.test_group_in_regex_gives_no_warning`, fails with the code of
+  1.2.0).
+- **LmProc takes the Bio-Formats jar and the JVM only from the environment that runs Python** (known issue 36;
+  [issue 30](https://github.com/reillyperovich/ImProc/issues/30)). Up to 1.2.0, `lmproc/bf.py` also searched
+  `CONDA_PREFIX`, `sys.base_prefix`, the interpreter's folder and the folder above it, and for the jar tried the
+  recursive pattern `**/bioformats_package.jar` in each. In a conda environment on Windows, `python.exe` sits at the
+  root of the environment, so the folder above it holds the other environments or is the root of a drive: an
+  environment without `bftools` (a pip installation, for example) then ran with the jar of another environment,
+  whose Bio-Formats version can differ from the pinned 8.0.0, and a large drive could take long to search. Now,
+  unless `LMPROC_BF_JAR` and `LMPROC_JVM` name the files, only fixed places inside `sys.prefix` are tried, in this
+  order: for the jar `bin/` (where every bioconda build of `bftools` puts it), `Library/bin/` and
+  `share/bftools*/`; for the JVM the places of conda-forge's `openjdk` (`Library/lib/jvm/bin/server/jvm.dll`,
+  `lib/jvm/lib/server/libjvm.so`, `lib/jvm/lib/server/libjvm.dylib`), then those of `openjdk` builds made before
+  July 2022, which put the JDK into the environment itself (`Library/bin/server/jvm.dll`, `lib/server/libjvm.so`,
+  `lib/server/libjvm.dylib`). Then, for the JVM only, JPype's default (`JAVA_HOME`, then the system's Java), unless
+  it lies inside another conda environment: activating a conda environment that has `openjdk` sets `JAVA_HOME` to
+  that environment's Java, which is now refused, with a message that names it, when ImProc runs from a different
+  environment (also when `JAVA_HOME` is a symbolic link into that environment). No pattern is recursive, the prefix is matched literally even when its name holds `[`, `*` or `?`,
+  and the matches of `share/bftools*/` are taken in sorted order. What changes for a run:
+  - In an environment created from `environment-lmproc.yml` and run with its own Python: nothing; its own jar and
+    JVM are used, as before.
+  - In an environment without `bftools`: `python -m lmproc` and `python -m lmproc verify` stop with exit code 2
+    ("could not start", nothing run), and `python -m improc quickstart --arm lm` reports LmProc as not run in this
+    environment, where they ran with the jar of another environment. If the activated conda environment has a jar,
+    the message names it and says that it is not used.
+  - In an environment without `openjdk`, while another conda environment that has it is activated: the same, where
+    they ran with the Java of the activated environment.
+  - In an environment without `openjdk` and with a Java outside every conda environment (a system Java, or a
+    `JAVA_HOME` outside every environment): that Java is still used, so that an installation with pip and the
+    system's Java keeps running, but no longer silently. When the JVM starts, one line on standard error
+    ("lmproc: note: no JVM in the environment that runs Python ...") names the JVM library and `JAVA_HOME`, and the
+    run records `jvm_found_by: jpype default`. With `LMPROC_JVM` set to that library the line is not printed.
+  - An `LMPROC_BF_JAR` or `LMPROC_JVM` that names no file (or a folder) stops with exit code 2; before, it was
+    passed over and the search went on.
+  - A virtual environment made from a conda environment no longer takes that environment's jar or Java: set
+    `LMPROC_BF_JAR` and `LMPROC_JVM`.
+
+  What a run used is recorded under `versions` in `run_config.used.yaml` and in `<name>.verify.json` of
+  `lmproc verify`: `bioformats_jar` and `bioformats` as before, and now also `jvm` (the JVM library given to JPype),
+  `jvm_found_by` (the step of the lookup that found it: `LMPROC_JVM`, `sys.prefix` or `jpype default`) and
+  `java_home` (the home folder of the Java that ran), beside `java` (its version; until now only in
+  `run_config.used.yaml`). A path found inside `sys.prefix` is written normalised; one named by `LMPROC_BF_JAR` or
+  `LMPROC_JVM`, or given by JPype, is written as it comes.
+  Documented in `docs/INSTALL.md` ("Java and Bio-Formats for a pip installation", lookup order; note on
+  `CONDA_PREFIX` for Linux and Slurm clusters), `lmproc/README.md`, `docs/lmproc/WORKFLOW.md` and
+  `THIRD_PARTY_NOTICES.md`. Tests: `tests/lmproc/test_bf_locate.py` (33 tests: Windows conda and POSIX layouts,
+  another environment's jar under the folder above the interpreter, under a drive-like root, in `CONDA_PREFIX` and
+  in `sys.base_prefix`; the `JAVA_HOME` of an activated other environment or of the base of a virtual environment,
+  refused, and used when `LMPROC_JVM` names it; a `JAVA_HOME` inside the running environment and a system Java,
+  used; the order of the jar places and of all six JVM places; no recursive pattern and no recursive glob; a prefix
+  with glob characters; the environment variables, a folder among them; exit code 2 of `python -m lmproc` and of
+  `python -m lmproc verify` when a variable names no file; the line on standard error for a Java outside the
+  environment, and its absence with `LMPROC_JVM`, with a Java of the running environment and with a refused one;
+  three tests with the real `jpype.getDefaultJVMPath()` and a stand-in JDK under `JAVA_HOME`: in another
+  environment, linked into another environment, and outside every environment). On Windows, in the environment of
+  `environment-lmproc.lock.txt`, 26 of the 33 do not pass with the `lmproc/bf.py` of 1.2.0 (15 failures and 11
+  errors), and with the current code 32 pass and one is skipped (the symbolic-link test, where the account may not
+  create links).
+
+- **LmProc `convert` and `lmproc.tools.crosscheck_lif`: the second decode of a `.lif` no longer pairs a tile with
+  a later image of the same name (known issue 32).** Without a LAS X UniqueID, the liffile image of a series is
+  found by the series name and its occurrence among the series of that name. Bio-Formats gives each tile of a
+  tile scan as a series with the scan's name, and liffile gives the scan as one image; up to 1.2.0 every image
+  took one occurrence, so in a file with a tile scan and, after it, another image of the same name, the second
+  tile was paired with that image. With equal sizes and data type the pixels of two different images were
+  compared: the tile was reported `FAILED_VERIFICATION` (second decoder `MISMATCH`) and written as
+  `<base>.FAILED.ome.tif`, although nothing was wrong with it. Now a tile scan takes one occurrence per tile
+  (`lmproc.naming.resolve_image`, the resolver of the catalogue, with the same rule: the tiles are counted only
+  when the counts add up to the number of series of that name; names are compared without leading and trailing
+  spaces of each path component). A tile is paired with its tile scan and recorded as `not compared`
+  (dimension M), as the first tile already was; the image after the scan is compared with itself. No wrong
+  conversion passed because of this, before or now. `lmproc/verify.py`: `lif_image_for_series`,
+  `second_decode_lif` and `second_decoder_check` take `n_series`; new `lif_series_occurrence(src, series)`,
+  which both callers use and which reads the series names once per source. Tests:
+  `tests/lmproc/test_second_decoder.py` (4 new, with stand-ins of liffile; none passes with the code of 1.2.0:
+  with its arguments, the second tile gives `MISMATCH` against the later image). Not run on a Leica file with
+  a tile scan and a later image of the same name.
+
+- **`paper/demo/fetch_open_data.py` no longer stops at the first source with git exit code 255.** The script
+  makes a blob-less clone at the fixed commit and checks out the listed paths, so git fetched the blobs during
+  the checkout. With git 2.56.1 on Windows that checkout ended with "unable to read sha1 file" and exit code
+  255 although the blobs had arrived (the same checkout, repeated, succeeded); the script showed a Python
+  traceback without git's message. Whether other versions of git do the same was not tested. Now the script
+  reads the ids of the listed blobs (`git ls-tree`), fetches them, and checks out afterwards, so the checkout
+  fetches nothing. A path that the commit does not hold, and any failure of git, stop the script with a
+  one-line reason and git's own message. The checkout is made with `core.autocrlf=false`, so that a text file
+  cannot arrive with other line ends than the commit has (the files of the table are binary and were not
+  affected; each is checked against its SHA-256 as before). Run on Windows after the change: 24 files checked
+  against `open_data_sources.json`. Tests: `tests/tools/test_paper_evidence.py` (5 new, with a local git
+  repository as the source; skipped when git is not installed).
+- LmProc: the reason recorded with the pixel-size tolerance of `.vsi` no longer says that no public `.vsi` was
+  available. Public `.vsi` files exist (OME sample archive, folder `CellSens/evident`); three were converted after
+  1.2.0, and on the 6 of their 11 series for which the file holds a vendor value, X and Y agreed with a relative
+  difference of 0 (Z is not compared; the other 5 series were not checked, for want of a vendor value). The
+  licence of these files was not established, so they are in no fetch script and no test, and the tolerance still
+  rests on the measurement of 2026-12-12 on files that are not public. The tolerance (1e-9) and the check are
+  unchanged; the text `tolerance_reason` in each new `conversion.json` is the new one. Same correction in
+  `KNOWN_ISSUES.md` (entry on the pixel size) and `docs/lmproc/WORKFLOW.md`. Test:
+  `tests/lmproc/test_readback_metadata.py`.
+- LmProc `catalog`, decoded-hash pass (`duplicates.decoded_series`): with `decode_threads: 8` and `jvm_heap: 1g`,
+  series with planes of 215 to 696 MB (three `.vsi` files, 14 series) ran out of Java heap
+  (`java.lang.OutOfMemoryError: Java heap space`) when several were read at the same moment; 7 of 14 series
+  failed in one measurement. Such a series was logged as "cannot read" and kept, so the run went on, but a
+  duplicate among these series was not found. Now (a) the planes that are in the JVM at one moment are kept
+  within a quarter of the heap the JVM may use (`Runtime.maxMemory()`); a plane larger than that is read alone;
+  and (b) a series that still runs out of heap is read again alone after the other series have ended, with a
+  line in `run.log`. The limit (a) lowers the number of failures but did not remove them in every run (in two
+  of four passes of 8 threads, 2 and 1 of 14 series still failed; the cause was not established), which is why
+  (b) exists. The digests are those of a pass with one thread (14 of 14 equal in two passes through the whole
+  function, in one of which a series was read again alone). A plane that does not fit the heap when it is read alone still cannot be read; raise `jvm_heap`.
+  Measured on the 14 series: one thread 386 to 448 s, 8 threads 292 to 387 s. No setting was added and no
+  default changed. Tests: `tests/lmproc/test_catalog_formats.py` (`TestDecodedHashWithinTheJavaHeap`).
+- **LmProc keeps the git commit when the check for local changes fails or is slow, and takes no index lock**
+  (known issue 44). Up to 1.2.0 the commit was read and `git status --porcelain -- lmproc config/lmproc` was run
+  inside one `try`, each with a limit of 20 s. When `git status` took longer (seen on a slow file system, on the
+  first run after the checkout was made), the commit already read was thrown away: every output recorded
+  `"git_commit": null` and `run.log` said `git None`, so two runs with `--identical-bytes` could differ only by how
+  fast git answered; and the stopped `git status` could leave `.git/index.lock` in the checkout. Now
+  (`lmproc.cli.git_commit_state`) a commit that was read is always recorded. The check for local changes compares
+  the tree ids that git holds for the commit (`git rev-parse HEAD:lmproc HEAD:config/lmproc`, object lookups
+  without a lock or a scan of the working tree) with `git_tree_sha()` of the two folders; equal ids mean no local
+  change. Only when they differ or cannot be compared is git asked, with
+  `git --no-optional-locks status --porcelain`, which does not write `.git/index`; a plain `git status` is no
+  longer run. What counts as a local change is as before: a file that git ignores does not, because `git status`
+  decides when the ids differ. A difference of line endings alone (CRLF for LF) is no longer a local change,
+  whatever `core.autocrlf` is: `git_tree_sha()` reads text as LF, so the ids are equal and git is not asked. Each
+  git call keeps its own limit of 20 s. When the check fails or gives no answer in time, the commit is recorded as read, without `-dirty`, and one line in `run.log` says so and
+  names `git_tree_lmproc`. `run_config.used.yaml` gains the top-level key `git_check` (`clean`, `local changes`
+  or `not checked: <reason>`); `versions` and the record have no new key, and `git_tree_lmproc` is unchanged.
+  Without git or outside a checkout `git_commit` stays `None`, as before. Tests:
+  `tests/lmproc/test_collect_versions.py` (22 tests).
+- **LmProc `convert`: a warning when the metadata of a file will not fit `jvm_heap`, a heap failure that says
+  what to change, and one retry** (known issue 45). `convert` builds the metadata of every series from the
+  OME-XML of the whole source file. Measured on two `.lif` files of about 1000 series each (18.4 and 21.1
+  million characters of OME-XML, Bio-Formats 8.0.0), this step alone needs a peak of about 50 to 110 bytes of
+  Java heap per character, 0.8 to 1.9 GiB for these files, so with `jvm_heap: 1g` series failed with
+  `java.lang.OutOfMemoryError`, different ones in each run; the heap kept between series did not grow and the
+  plane reads needed at most 0.3 GiB. With `jvm_heap: 8g` every series was converted, at the same speed. Three
+  changes, all in `convert_file()` (`lmproc/jobs.py`):
+  - *Warning.* Before the series of a file are converted, the length of its OME-XML
+    (`convert.source_ome_xml_length()`; the text is kept for the series, as before) is compared with the largest
+    heap of the JVM (`Runtime.maxMemory()`). When length x 100 bytes is more, `run.log` has one line per file,
+    `WARNING <source file>: the OME-XML of this file has ... characters; ...`, with the expected peak, `jvm_heap`
+    and a suggested value of at least 2 x length x 100 bytes, rounded up to whole GiB (`4g` for the two files; a
+    rule of thumb: `4g` was tested on the file with 21.1 million characters and `8g` on both, and every series was
+    converted). The run goes on. With `--jobs N`, N times `jvm_heap` must fit the
+    memory of the computer.
+  - *Message.* A series that fails for Java heap has an `ERROR` line that adds: that the Java heap ran out, the
+    step (building the metadata, reading planes, writing the OME-TIFF, a read-back of the written file),
+    `jvm_heap`, the largest heap of the JVM, the length of the OME-XML of the file, and the value to raise
+    `jvm_heap` to, as in the warning. The same text is the `reason` in `<name>.conversion.json`, which is written
+    for such a series with `status: FAILED_JAVA_HEAP` and without `output` (also `error`, `step`, `jvm_heap`,
+    `jvm_max_heap_bytes`, `ome_xml_characters`), so no later step takes the series as converted and the next run
+    converts it and moves this record to `_superseded/`; when the output of an earlier conversion and its record
+    are in place (`--force`), both are left as they are and the `ERROR` line says so.
+  - *One retry.* Before a series is failed for Java heap, the source file is closed, a garbage collection is run
+    (`bf.collect_garbage()`: Python, then `System.gc()`), the file is opened again (a new reader, without the
+    cached OME-XML) and the series is converted once more, in the same run and, with `--jobs N`, in the same
+    worker. `run.log` has a line `RETRY <folder>/<name>: the Java heap ran out during <step> (...); ...`. A
+    series that passes is counted as ok, its `OK` line ends with `(after a retry for Java heap)`, and the
+    summary line names the number, for example `convert: ok 18 (2 after a retry for Java heap), failed 0, ...`;
+    without such a series the summary line is as before. A series is converted at most twice per run. What the
+    first conversion left in the staging folder is moved to `_superseded/`, as for any conversion that starts
+    again, and the outputs after a retry have the same bytes as without one. If the file cannot be opened
+    again, the series not yet converted are failed. The retry helps only when the heap is close to enough; it
+    does not replace a larger `jvm_heap`: with `1g` it converted 2 of the 2 series that had failed in one of the two
+    files and 0 of 12 in the other.
+
+  Not changed: how the metadata is built, the default of `jvm_heap` (`1g`: every job has its own heap, and most
+  files need far less), and that a series which fails with another error has no `<name>.conversion.json` (the
+  message is in `run.log`); an out-of-heap error inside a check that records "not compared" is still recorded
+  so and does not start a retry. The test for this error is now one function for the catalogue and the
+  conversion (`bf.out_of_java_heap()`). Tests: `tests/lmproc/test_convert_heap_retry.py`.
+- **LmProc `report` no longer names a microscope that it does not know** (known issue 47). The first sentence of
+  `METHODS_batch_conversion.md` always named "the SpinSR spinning-disk and BX53 microscopes" and "the Stellaris 8",
+  and the column `instrument` of `worked_up_images.csv` and `worked_up_images_not_ok.csv` gave one of the three for
+  every image, also for files of other vendors, since 1.0.0. The sentence now gives the number of source files
+  converted in each format, for example "(3 Zeiss .czi, 12 Leica .lif)", and the paragraph ends with a `TODO` line that
+  asks for the microscope and says where to find what the files record. The column keeps its name and holds "not
+  determined (Zeiss .czi)"; the first page of a combined PDF shows the same text when the table is there from an
+  earlier run. `summary.json` gains `source_formats_of_series_converted_ok`. The OME-TIFFs, their metadata, the PNGs and
+  the measurements never held the name and are unchanged. Test: `tests/lmproc/test_core_failure_reporting.py`
+  (`test_no_microscope_is_named`).
+- The test that a projection waits for its parent file (`tests/lmproc/test_convert_jobs.py`) could fail on Windows
+  although the conversion was right: two worker processes appended to one trace file at the same moment and one of
+  the lines was lost. The lines are now written one at a time. No package code changed.
+
 ## 1.2.0 - 2026-12-15
 
 Upgrading from 1.1.0: [docs/UPGRADING.md](docs/UPGRADING.md) lists every change below that alters the result,
