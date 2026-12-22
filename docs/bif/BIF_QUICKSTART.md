@@ -1,9 +1,9 @@
-# ImProc 1.2.0 at the UBC Bioimaging Facility: quick start
+# ImProc 1.3.0 at the UBC Bioimaging Facility: quick start
 
 For staff and users of the UBC Bioimaging Facility (BIF). This repository is the facility copy of
-[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.2.0 (tag `bif-v1.2.0`): the code, tests,
-configuration templates and environments are those of ImProc v1.2.0, unchanged. The earlier copy of ImProc v1.0.0
-is the tag `bif-v1.0.0`. The facility copy adds this page,
+[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.3.0 (tag `bif-v1.3.0`): the code, tests,
+configuration templates and environments are those of ImProc v1.3.0, unchanged. The earlier copies are the tags
+`bif-v1.2.0` and `bif-v1.0.0`. The facility copy adds this page,
 the instrument and compute notes in [../UBC_RESOURCES.md](../UBC_RESOURCES.md), and a section in the README.
 
 ImProc is licensed under the Apache License, Version 2.0 ([LICENSE](../../LICENSE), [NOTICE](../../NOTICE)): you may
@@ -33,7 +33,7 @@ ImProc runs on the CPU; it does not need the GPU. Any Windows, macOS or Linux co
 ## 1. Get the code (once per release)
 
 ```bat
-git clone --branch bif-v1.2.0 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
+git clone --branch bif-v1.3.0 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
 ```
 
 Run every command below from that folder (the one that holds `README.md`).
@@ -56,6 +56,9 @@ micromamba run -n emproc-<you> python -m unittest discover -s tests/emproc -t .
 micromamba run -n emproc-<you> python -m unittest discover -s tests/improc -t .
 micromamba run -n emproc-<you> python -m unittest discover -s tests/tools -t .
 ```
+
+An environment made for 1.2.0 can be used as it is: the environment files have not changed. LmProc takes Java and
+Bio-Formats only from the environment that runs it, so use the one made from `environment-lmproc.yml` for LmProc.
 
 Each command must end in `OK`; a few tests that need another operating system or an optional package may be
 reported as skipped. The number of tests in each suite is given in the table "The three arms" of the
@@ -94,13 +97,28 @@ run inside Dragonfly only ([macros/emproc/README.md](../../macros/emproc/README.
 files lie in several `stack*` folders, the conversion identifier leaves out repeated file names; check such a source
 against the digests in `meta/<base>.conversion.json` ([KNOWN_ISSUES.md](../../KNOWN_ISSUES.md), entry 29).
 
+New in 1.3.0, for LmProc:
+
+- **Continuing a folder that 1.2.0 made.** Keep its `improc_manifest.json` files and `_superseded` folders until your
+  first run with 1.3.0: they are the evidence that the finished files are unchanged. That run reads every output once.
+  Without them, and for files of 1.0.0, the series are converted again ([docs/UPGRADING.md](../UPGRADING.md)).
+- **Several files at a time.** `--jobs N` converts N source files at once. Each job needs the memory of a whole run, and
+  one file alone gains nothing. The machine is shared: start with `--jobs 2`
+  ([docs/lmproc/WORKFLOW.md](../lmproc/WORKFLOW.md), "Worker processes").
+- **Large `.lif` files.** If `run.log` has a `WARNING` about the Java heap, stop the run, set `jvm_heap` in your
+  configuration to the value it names, and start again (entry 45).
+- **After exit code 1**, look in `run.log` for `FAIL`, `ERROR` and `NOT ACCEPTED AS DONE`: the tables can still say `ok`
+  for a file that such a line names (entry 52). Give no source file a name that ends in `.FAILED` (entry 53).
+- **The methods paragraph** no longer names a microscope. Up to 1.2.0 it named the SpinSR, the BX53 and the Stellaris 8
+  for every input: check text that you took from it, and fill in the microscope yourself (entry 47).
+
 ## 4. Keep and cite
 
-Outputs are yours: keep the run folder's `run.log`, the reports, `improc_manifest.json` and the generated methods
-paragraph with your data. `python -m improc verify <output folder>` later checks every file against the manifest
-(exit code `0` all data files as written). Please cite ImProc as given in [CITATION.cff](../../CITATION.cff) in publications,
-presentations and reports that use its outputs. A manuscript describing ImProc is in preparation; once it is
-published, please cite it as well (see "How to cite" in the [README](../../README.md)). If ImProc is the only
+Outputs are yours: keep the run folder's `run.log`, the reports, `improc_manifest.json`, the `_superseded` folders
+and the draft of the methods paragraph with your data. `python -m improc verify <output folder>` later checks every
+file against the manifest of the run that wrote it (exit code `0` all data files as written). Please cite ImProc as
+given in [CITATION.cff](../../CITATION.cff) in publications, presentations and reports that use its outputs. A
+manuscript describing ImProc is in preparation; once it is published, please cite it as well (see "How to cite" in the [README](../../README.md)). If ImProc is the only
 quantitative analysis of your microscopy research, consider inviting Reilly Perovich as a co-author on your paper or
 other output, in addition to citing ImProc.
 
