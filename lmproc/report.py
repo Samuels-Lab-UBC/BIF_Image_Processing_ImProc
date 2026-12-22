@@ -4,9 +4,11 @@
 lmproc.report - STEP 4. Tables that document exactly what happened.
 
 Written to <work_dir>/reports/:
-    conversion_log.csv        one row per series: status, verification, size, time, pixel-size check
+    conversion_log.csv        one row per series: status, verification, second decoder, size, time,
+                              pixel-size check
     worked_up_images.csv      the final list of processed images (e.g. for a
-                              results appendix): folder, image, source, instrument,
+                              results appendix): folder, image, source, format of
+                              the source file (column `instrument`),
                               dimensions, channels, pixel size, date, files; only
                               series whose conversion status is 'ok'
     worked_up_images_not_ok.csv  the same columns for every other series to convert
@@ -31,17 +33,20 @@ Written to <work_dir>/reports/:
     access_denied.csv         source folders that could not be read
     metadata_corrections.csv  every OME field filled or corrected, per series
     summary.json              counts, bytes, versions
-    METHODS_batch_conversion.md  methods paragraph generated from the above
+    METHODS_batch_conversion.md  methods paragraph generated from the above; it
+                              does not name the microscope (a TODO line asks for it)
 """
 from __future__ import annotations
 
 import glob
 import json
 import os
+from collections import Counter
 
 import pandas as pd
 
 from . import naming as nm
+from .convert import SECOND_DECODE_NOT_RECORDED, second_decode_status
 
 
 def _load_reports(series: pd.DataFrame) -> list[dict]:
@@ -183,6 +188,7 @@ def build_reports(cfg: dict, versions: dict, log=print) -> dict:
             planes_identical_tifffile=str(v.get("checks", {}).get("planes_identical", "")),
             planes_identical_bioformats=str(bfv.get("planes_identical", "")),
             ome_xml_schema_valid=v.get("ome_xml_schema_valid"),
+            second_decoder="" if d["status"] == "NOT_RUN" else second_decode_status(d),
             original_metadata_annotations=v.get("checks", {}).get("original_metadata_annotations"),
             seconds=d.get("seconds", {}).get("total"),
             **_pixel_size_check_columns(v.get("pixel_size_check"))))
@@ -291,6 +297,11 @@ def build_reports(cfg: dict, versions: dict, log=print) -> dict:
         "folders_access_denied": _rows("access_denied.csv"),
         "sources": cfg.get("sources"), "output_root": cfg.get("output_root"),
         "series_converted_ok": int((log_df.status == "ok").sum()),
+        # of these, how many an independent second decoder compared ("identical"), and how many it did not
+        "second_decode_of_series_converted_ok": {
+            k.replace(" ", "_"): int(((log_df.status == "ok") & (log_df.second_decoder == k)).sum())
+            for k in ("identical", "not compared", SECOND_DECODE_NOT_RECORDED)},
+        "source_formats_of_series_converted_ok": _source_formats(reps),
         "series_failed": int((~log_df.status.isin(["ok", "NOT_RUN"])).sum()),
         "series_not_run": int((log_df.status == "NOT_RUN").sum()),
         "output_folders": sorted(wu_df.out_folder.unique().tolist()),
@@ -308,12 +319,28 @@ def build_reports(cfg: dict, versions: dict, log=print) -> dict:
     return summary
 
 
+# What the extension of a source file says for certain: the format and its vendor. Files of one format come from many
+# microscopes, so no microscope is named here, in the tables or in the methods paragraph (known issue 47).
+_FORMAT_NAMES = {".vsi": "Evident/Olympus .vsi", ".oif": "Evident/Olympus .oif", ".oib": "Evident/Olympus .oib",
+                 ".oir": "Evident/Olympus .oir", ".lif": "Leica .lif", ".czi": "Zeiss .czi", ".lsm": "Zeiss .lsm",
+                 ".nd2": "Nikon .nd2", ".ims": "Imaris .ims"}
+
+
+def format_name(ext) -> str:
+    """Name of the file format of a source file, from its extension; an unknown extension is returned as it is."""
+    ext = str(ext).lower()
+    return _FORMAT_NAMES.get(ext, ext)
+
+
 def _instrument(r) -> str:
-    if r["ext"] == ".lif":
-        return "Leica Stellaris 8 (LAS X .lif)"
-    if "BX_53" in r["rel"] or "bx53" in r["rel"].lower():
-        return "Olympus BX53 (cellSens .vsi)"
-    return "Evident SpinSR spinning disk (cellSens .vsi)"
+    """Text of the column `instrument`: the microscope is not determined; the format of the source file is given."""
+    return f"not determined ({format_name(r['ext'])})"
+
+
+def _source_formats(rows: list[dict]) -> dict:
+    """{extension: number of source files} of the series converted ok (each source file is counted once)."""
+    files = {(str(r["_row"]["ext"]).lower(), str(r["_row"]["path"])) for r in rows if r["status"] == "ok"}
+    return dict(sorted(Counter(ext for ext, _ in files).items()))
 
 
 def methods_text(s: dict, cfg: dict) -> str:
@@ -326,16 +353,16 @@ def methods_text(s: dict, cfg: dict) -> str:
     todo_line = (f"\nTODO: {s['sessions_todo']} session row(s) have organism/description NOT confirmed by "
                  "the owner (sessions_status.csv); folder names using them are provisional.\n"
                  if s.get("sessions_todo") else "")
+    formats = ", ".join(f"{n} {format_name(ext)}" for ext, n in
+                        (s.get("source_formats_of_series_converted_ok") or {}).items()) or "none converted"
     n_fail, n_not_run = int(s.get("series_failed") or 0), int(s.get("series_not_run") or 0)
     fail_line = (f"\nNOT VERIFIED: {n_fail} series failed verification and {n_not_run} series were not run "
                  "(status per series in conversion_log.csv, rows in worked_up_images_not_ok.csv); they are not "
                  f"among the {s['series_converted_ok']} verified OME-TIFFs.\n" if (n_fail or n_not_run) else "")
     return f"""# Batch conversion of light-microscopy data (generated by lmproc)
 
-Raw light-microscopy files (Evident/Olympus cellSens `.vsi` with `.ets` pixel
-data from the SpinSR spinning-disk and BX53 microscopes; Leica LAS X `.lif`
-from the Stellaris 8) were converted to OME-TIFF with a scripted, version-
-controlled pipeline (ImProc `lmproc` {v.get('lmproc')}, git {v.get('git_commit')}).
+Raw light-microscopy files ({formats}) were converted to
+OME-TIFF with a scripted, version-controlled pipeline (ImProc `lmproc` {v.get('lmproc')}, git {v.get('git_commit')}).
 Files were read with Bio-Formats {v.get('bioformats')} (Linkert et al., 2010)
 through JPype {v.get('jpype')}; Leica channel descriptions were additionally
 read from the LIF XML with liffile {v.get('liffile')}. Each image series was
@@ -392,4 +419,7 @@ products stored inside `.lif` projects (FLIM-analysis child images and
 'separated' images; {s.get('series_classes', {}).get('lasx_derived', 0)} series)
 were listed with their parent acquisition and not converted. Copies with
 identical content (SHA-256 of every pixel-bearing file) were converted once.
+
+TODO: name the microscope(s). ImProc does not determine which instrument acquired the files; what each file
+records is in `meta/<base>.original_metadata.json`.
 {fail_line}{todo_line}"""

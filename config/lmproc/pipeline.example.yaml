@@ -16,7 +16,8 @@ sources:
   - '<data-root>'
 
 # Never scanned. Matching is on WHOLE path components (lmproc/dedupe.py): '<x>/_temp' prunes
-# '<x>/_temp/a' but not '<x>/_temp2'. output_root is always excluded as well.
+# '<x>/_temp/a' but not '<x>/_temp2'. output_root does not belong here: it must lie outside every
+# source folder (below), and the scan never enters it.
 exclude_paths: []
 # Folder names pruned wherever they occur (whole component, case-insensitive), e.g. ['_temp'].
 exclude_dir_names: []
@@ -32,7 +33,10 @@ exclude_reasons: {}
 # EXAMPLE: ['(?i)^backup_']
 session_containers: []
 
-# --- where results go (all outside the repository) ----------------------------------------------
+# --- where results go (all outside the repository and outside every source folder) ---------------
+# The command line refuses output_root, work_dir, config_dir or analysis.output_root inside the
+# repository or inside (or equal to) a folder of `sources`, with exit code 2 ("outputs must not be
+# written into a source folder"); nothing is run. Excluding the folder does not lift this.
 # Converted data:
 #   <output_root>/<YYYY_MM_DD_Org_description>/tif/<base>.ome.tif
 #   <output_root>/<YYYY_MM_DD_Org_description>/png/<base>__<variant>.png
@@ -55,7 +59,13 @@ include_classes: [raw, deconvolved, cs_projection]
 # Stem suffixes written by cellSens deconvolution ("5 Adv. MLE" etc.); longest first is safest.
 deconvolved_suffixes: ['_5ADVMLE', '_deconvo', '_deconv', '_decon', '_CI', '_ADVMLE']
 
-# Java heap for Bio-Formats.
+# Java heap for Bio-Formats. convert builds the metadata of each series from the OME-XML of the whole source
+# file: set jvm_heap to at least 2 x (characters of that OME-XML) x 100 bytes. run.log has a WARNING line with
+# the numbers for a file that needs more than this value; a series that runs out of heap is converted once more
+# and then fails with a line that names this key. A rule of thumb: for a .lif of about 1000 series with 18 to 21
+# million characters, '8g' was tested and converted every series at the same speed, with about 3.7 GiB more peak
+# memory per process. With --jobs N (convert.jobs), every job has its own heap: N times that memory must fit
+# the memory of the computer.
 jvm_heap: '1g'
 
 tiff:
@@ -85,6 +95,11 @@ second_decoder:
 # Every conversion record lists both values, their relative difference and the outcome (pixel_size_check).
 convert:
   on_pixel_size_mismatch: refuse
+  # Number of worker processes for convert (also --jobs N on the command line, which takes precedence).
+  # 1 (default): source files are converted one after the other in one process. N > 1: up to N source files at a
+  # time, each in its own process with its own Java virtual machine (memory: about N times that of one job, plus
+  # the main process). Outputs, records and tables are the same for every N; see lmproc/README.md.
+  jobs: 1
 
 render:
   # Linear display range per channel from percentiles of the 2-D image that is rendered
@@ -236,6 +251,7 @@ duplicates:
   by_pixels: true              # same pixel files, different header (.ets / .oif planes)
   lif_series: true             # LAS X images present in another .lif (memory-block SHA-256)
   decoded_series: true         # series with identical decoded planes in another container
+  # series read at the same time; the planes held at one moment are kept within a quarter of jvm_heap
   decode_threads: 8
   lif_include_lifext: true     # .lifext belongs to the content of its .lif
   backup_patterns: ['(?i)backup']

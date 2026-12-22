@@ -8,7 +8,7 @@ steps (without `--steps`, the five pipeline steps `catalog,convert,render,analys
 ```
 python -m lmproc --config <pipeline.yaml> --steps <comma-separated names>
 python -m lmproc verify --source <vendor file> --series <n> --ome-tiff <file> --out <folder>
-python -m lmproc.tools.qa_full_run --config <pipeline.yaml>
+python -m lmproc.tools.qa_full_run --config <pipeline.yaml> [--match "<regex>"] [--match-base "<regex>"] [--limit N]
 python -m lmproc.tools.crosscheck_lif --catalog <work_dir>/catalog_series.csv --out <csv>
 python -m lmproc.qc --list-steps
 ```
@@ -31,7 +31,7 @@ control: [qc/METHODS.md](qc/METHODS.md) and [qc/INPUT_SCHEMA.md](qc/INPUT_SCHEMA
 | The OME-XML is valid | The OME-XML is validated against the OME schema (Bio-Formats `OMEXMLService`) before the file is accepted |
 | A failed file cannot pass as good | A file that fails any check is renamed `<base>.FAILED.ome.tif` and gets `status: FAILED_VERIFICATION`; a file that an earlier conversion left under the good name is moved to `_superseded/`. `render`, `analyse` and the combined PDF skip a series whose conversion record is not `ok` and list it with that status (`png_skipped.csv`, `analysis_skipped.csv`, `qa_combined_pdfs.csv`) |
 | Two series never share an output file | Output names are made unique without regard to case before anything is converted; if they cannot be, `catalog` stops. A conversion record counts for a series only when it names that series' own source file and series number |
-| Re-running is safe | A series whose verified OME-TIFF exists with the recorded size is skipped; `analyse` skips a series whose analysis records `ok` for the same OME-TIFF; `--force` redoes them. A file that would be replaced is moved to `_superseded/` first; tables of an earlier run are copied to `<work_dir>/_superseded/<UTC time>/` |
+| Re-running is safe | A series whose verified OME-TIFF exists with the recorded size and SHA-256 is skipped; `analyse` skips a series whose analysis records `ok` for the same OME-TIFF; `--force` redoes them. A file that would be replaced is moved to `_superseded/` first; tables of an earlier run are copied to `<work_dir>/_superseded/<UTC time>/` |
 | The same pixels are converted once | Duplicates are found by content (SHA-256 of every pixel-bearing file, of the pixel files alone, of LIF memory blocks or of decoded planes), not by name; one canonical copy is converted and the others are listed |
 | No date is invented | Acquisition dates come from the file metadata (UTC converted to the configured time zone); undated series inherit only from their parent acquisition or a single-date container, otherwise they are held (`hold:NODATE`) and listed |
 | Every PNG says how large it is | Every PNG carries a calibrated scale bar, or is listed in `scale_bar_missing.csv` with the reason; a calibration is never assumed |
@@ -55,6 +55,7 @@ key is explained by a comment in the template; the values shown are the defaults
 | `analysis.flim` not set | FLIM parameters are `lmproc.flim.DEFAULTS`, identical to `config/lmproc/blocks/flim.yaml` |
 | `naming` empty | Every organism proposal is `Xx`; the study supplies its own vocabulary (`naming.organisms`, `description_keep_tokens`, `organism_names`) |
 | `constructs.windows` empty | No sample annotation; `constructs.primary_label_prefixes` is empty by default |
+| `convert.jobs` | `1` (default): `convert` runs in the one process, as up to 1.2.0. A larger whole number: that many source files are converted at a time, each in its own worker process (section 3.2, "Worker processes"); `--jobs N` on the command line overrides it; a value below 1 or not a whole number is refused |
 | `convert.on_pixel_size_mismatch` | `refuse` (default), `ome` or `vendor`: what `convert` does when the Bio-Formats pixel size and the vendor value differ by more than the tolerance of the format (section 3.2, step 3 (f)); any other value is refused |
 
 Before anything starts, the command line refuses (exit code 2, message naming the problem): a wrong command line, an
@@ -64,7 +65,8 @@ the default in force; the children of `exclude_reasons`, `code_commits`, `naming
 `naming.organism_names` are data and are not checked; the group names under `render.display_groups` are free and
 each group is checked by its own rules, section 3.3), an output folder inside the repository or inside a source
 folder, an `analysis.combined_dir` that is not a plain folder name, a configuration
-file that is not valid YAML, an invalid `--match` / `--match-base` regular expression, a negative `--limit`
+file that is not valid YAML, an invalid `--match` / `--match-base` regular expression, a negative `--limit`, a
+`--jobs` or `convert.jobs` below 1
 (`--limit 0`, like no `--limit`, means no limit), and a run that cannot start (`run.log` not writable, the JVM
 does not start). A series that fails to convert, render or analyse does not stop the run; it is reported in
 `run.log`, `conversion_log.csv` and `analysis_skipped.csv`, and the run then ends with exit code 1 (counts per step
@@ -77,21 +79,39 @@ failed series counted by `report`; a member of a display group that cannot be re
 exception that stops the run also gives exit code 1 (traceback appended to `run.log`). Exit code 0 means that every
 requested step ran and no item failed or was left unverified. Every run writes `<work_dir>/run_config.used.yaml` (configuration,
 command line, software versions, `git_commit`, `git_tree_lmproc`) and appends everything it prints to
-`<work_dir>/run.log`. At the end it writes `improc_manifest.json` into `work_dir`, `output_root` and
+`<work_dir>/run.log`. `git_commit` is the commit of the checkout, with `-dirty` when `lmproc/` or `config/lmproc/`
+differ from it (a file that git ignores does not count, nor does a difference of line endings alone), and `None`
+without git or outside a checkout. The check for local changes takes no lock in the checkout and does not write
+`.git/index`; its outcome is the top-level key `git_check` of `run_config.used.yaml` (`clean`, `local changes` or
+`not checked: <reason>`). When the check fails or gives no answer in time, the commit is recorded as read, without
+`-dirty`, and `run.log` says so in one line (known issue 44). At the end it writes `improc_manifest.json` into `work_dir`, `output_root` and
 `analysis.output_root`, listing every file it created or changed there with its SHA-256 and class; a manifest that
 cannot be written ends the run with exit code 1 (since 1.2.0), and `python -m improc verify <folder>` checks a folder
-later ([PROVENANCE.md](../PROVENANCE.md)). By default the record embedded in every OME-TIFF, PNG and PDF ends with the
+later ([PROVENANCE.md](../PROVENANCE.md)). Give it `output_root`: it checks every manifest below the folder, so with
+`work_dir` inside `output_root`, as in the template (`<output-root>/_pipeline`), one command checks both (a file
+is listed only in the manifest of the innermost of these folders that holds it). A file that the last run did not
+write (a series "already done") is checked against the manifest of the run that wrote it, kept in `_superseded/`. A `work_dir` or
+`analysis.output_root` outside `output_root` is checked by giving that folder too. By default the record embedded
+in every OME-TIFF, PNG and PDF ends with the
 run id, install id, start time and configuration hash of the run, as in 1.1.0, and `run.log` says
 `identical bytes: off`. With `--identical-bytes` (or `IMPROC_IDENTICAL_BYTES=1`, which the worker processes of the FLIM
 fits inherit) the record leaves these four out, and two runs of one version on the same sources with the same
-settings and the same folders write the same bytes into every file of class `data`, whatever `tiff.threads` is; the
+settings and the same folders write the same bytes into every file of class `data`, whatever `tiff.threads` and
+`--jobs` are; the
 run records
 (`run.log`, `run_config.used.yaml`, `source_hashes.csv`, `conversion_log.csv`, `<name>.conversion.json`, which holds
-the conversion time) differ by design. The OME-TIFF's `UUID` is derived from the source's SHA-256, the series and the
+the conversion time) differ by design. The record still holds the software versions and `git_commit`, so the
+same bytes need the same commit and the same answer of the check for local changes (`git_check` above); a check
+that was not made records the commit without `-dirty`. The OME-TIFF's `UUID` is derived from the source's SHA-256, the series and the
 version (since 1.2.0; random before).
 
 Environment variables: `LMPROC_BF_JAR` (path of `bioformats_package.jar`) and `LMPROC_JVM` (path of the JVM library)
-override the search in the conda environment (`lmproc/bf.py`).
+override the search, which looks only at fixed places in the environment whose Python runs (`lmproc/bf.py`; order in
+`docs/INSTALL.md`, "Java and Bio-Formats for a pip installation"), then, for the JVM only, at JPype's default
+(`JAVA_HOME`, then the system's Java) unless that Java lies inside another conda environment. A Java taken from
+outside the environment in this way is named in one line on standard error and recorded as
+`jvm_found_by: jpype default` under `versions` in `run_config.used.yaml`. A variable that names no file is an
+error.
 
 ## 3. Steps
 
@@ -107,8 +127,10 @@ Reads the source folders (read-only) and the existing `<config_dir>/sessions.csv
    `unreadable` (Bio-Formats could not open it; message recorded), `sidecar` (`.ets`, `.lifext`, files of a
    `.oif.files` folder) and `other`.
    * Exclusions (`exclude_paths`, `exclude_dir_names`, `exclude_files`) match whole path components: `<x>/_temp` prunes
-     `<x>/_temp/a` but not `<x>/_temp2`. `output_root` is always excluded. Folder names (`exclude_dir_names`) match
-     case-insensitively on every platform; paths (`exclude_paths`, `exclude_files`) are case-insensitive on Windows only.
+     `<x>/_temp/a` but not `<x>/_temp2`. The scan never enters `output_root`; that is a second safeguard, not a
+     way to place the output inside a source folder, which the command line refuses (exit code 2, "outputs must not
+     be written into a source folder"). Folder names (`exclude_dir_names`) match case-insensitively on every
+     platform; paths (`exclude_paths`, `exclude_files`) are case-insensitive on Windows only.
    * Folders that cannot be listed are recorded in `access_denied.csv` and `run.log`; they are not treated as absent.
    * A cellSens `.vsi` is a header and a thumbnail; the image is in the `.ets` files of the folder `_<stem>_`. A `.vsi`
      copied without that folder is `header_only` and listed in `missing_pixel_data.csv`, with the copy that was
@@ -179,7 +201,11 @@ Reads the source folders (read-only) and the existing `<config_dir>/sessions.csv
    and is still listed with status `NODATE`; only dated images take part in the `FOLDER_DATE_MISMATCH` check.
 6. **Output folder names** `YYYY_MM_DD_<Org>_<description>`. The organism code is proposed from path tokens with the
    vocabulary of `naming.organisms` (`Mx` = tokens of more than one code, `Xx` = none) and confirmed by a person in
-   `<config_dir>/sessions.csv` (columns `organism_confirmed`, `description_confirmed`). The description is the session
+   `<config_dir>/sessions.csv` (columns `organism_confirmed`, `description_confirmed`). A confirmed code is two
+   letters, the first a capital (a code of `naming.organisms`, `Xx` for none or an unknown organism, `Mx` for more
+   than one); any text other than an empty cell confirms the row and is used in the folder name as written (the
+   code, unlike the description, is not cleaned, so use letters only), and the cover page of the combined PDF
+   names the organism only for a code of two letters. The description is the session
    folder's own name with date and organism tokens removed (the user's words); names shorter than four characters are
    extended with the words shared by the file names. A file directly in a source folder (no session folder) is its
    own session, named after the file's stem (`name_session_rule` `own-file`); two such files share an output folder
@@ -265,7 +291,11 @@ For every series with `action == convert` (after `--match`, `--match-base`, `--l
    may order otherwise; another data type) and a file that nd2 cannot open or decode. The record names the pairing
    (`match` `position`, `channel_pairing`) and the sizes nd2 gives (`nd2_sizes`); a differing plane is listed with
    `nd2_sha256`. The key `second_decoder.enabled: false` switches the second decode off;
-   each record then says so. Before this, the decode of the source was checked only by the separate tool
+   each record then says so. A series that no second decoder compared (any other format, the second decode
+   switched off, or no pairing) is "not compared" and passes when every other check passes; `run.log` counts these
+   apart ("convert: second decode of the N series ok or already done: compared and equal A, not compared B"), and so
+   do `summary.json` (`second_decode_of_series_converted_ok`) and `conversion_log.csv` (column `second_decoder`).
+   Before this, the decode of the source was checked only by the separate tool
    `crosscheck_lif`, and a decoding fault of Bio-Formats passed both read-backs, because Bio-Formats both decoded the
    source and was one of the two readers.
    Since after 1.1.0: (f) the **check of the pixel size against the vendor metadata** (`pixel_size_check`): the X
@@ -282,7 +312,10 @@ For every series with `action == convert` (after `--match`, `--match-base`, `--l
    with its reason): `.lif` 1e-9, measured on the 9 series to convert of the 5 public `.lif` files of
    `paper/demo/open_data_sources.json` (largest difference 2.0e-16, rounding) and on the maintainer's own files,
    the tolerance of the read-back comparison; `.vsi` 1e-9, measured on the maintainer's own cellSens files (48
-   series, all within 1e-12) because no public `.vsi` was available (TODO: repeat on a public file). The
+   series, all within 1e-12). Public `.vsi` files exist (OME sample archive, folder `CellSens/evident`): three were
+   converted after 1.2.0, and on the 6 of their 11 series with a vendor value X and Y agreed with a relative
+   difference of 0; their licence was not established, so they are in no fetch script and the measurement is not
+   repeatable from this repository (TODO: repeat on a public file whose licence allows it). The
    measurement is repeatable with `lmproc.tools.pixel_size_agreement` (section 3.6). Not checked, with the reason, and neither
    passed nor failed: Z (Bio-Formats 8.0.0 takes the Z step of a `.lif` from the entry `dblStepSize`; the `.vsi`
    entry holds X and Y only), an axis without a value from one of the readers (a vendor value that fills an empty
@@ -303,12 +336,102 @@ For every series with `action == convert` (after `--match`, `--match-base`, `--l
    an integer factor (for the PNGs only).
 
 Writes `<output_root>/<folder>/tif/<base>.ome.tif` and, in `<folder>/meta/`: `<base>.conversion.json` (status,
-verification, plane map `plane_zct`, `plane_sha256`, enriched fields, `physical_size_written` (per axis the pixel
+`output_bytes` and `output_sha256` of the OME-TIFF as it was left, verification, plane map `plane_zct`, `plane_sha256`, enriched fields, `physical_size_written` (per axis the pixel
 size in the OME-XML in micrometres and its source: `bioformats`, `vendor` for a vendor value that filled an empty
 field, `vendor_on_mismatch` for a vendor value written over the Bio-Formats value with
 `convert.on_pixel_size_mismatch: vendor`, or `none`), `verification.pixel_size_check`, writer, timings, versions),
 `<base>.original_metadata.json` and `<base>.proj.npz`. Source files (`.vsi` and every `.ets`, `.lif`, ...) are hashed
 once per run and appended to `<work_dir>/source_hashes.csv`. Needs Java and the Bio-Formats jar.
+
+Re-run: a series is skipped ("already done") only when its record is the record of this series, has status `ok`, and
+the OME-TIFF still has the size and the SHA-256 that the record holds; every output is read once for this. An
+output that differs from its record is not taken as done: the log names it ("NOT ACCEPTED AS DONE", with the
+reason), the series is converted and verified again, and the present file and its sidecars are moved to
+`_superseded/`. `--force` converts every selected series again without this check.
+
+Records written by 1.2.0 or earlier hold no `output_sha256`. The size alone is not accepted for them. Such a series
+is taken as done only when a run manifest of `output_root` (`improc_manifest.json`, or one kept in
+`<output_root>/_superseded/`) is the manifest of the run that converted it: it lists the `conversion.json` with the
+SHA-256 that the record has now, its run started no later than the conversion, and it lists the OME-TIFF with the
+size and the SHA-256 that the file has now. The SHA-256 is then written into the record (`output_sha256`, with
+`output_sha256_from` naming the manifest; the earlier record goes to `_superseded/`) and the log says "ACCEPTED AS
+DONE" once for the series. The manifest of a later run is not evidence. If no manifest qualifies (it was deleted, the
+outputs were moved without it, the record was edited, or it was written by 1.0.0 to 1.1.0, known issue 49), the series
+is converted again as above. Keep the manifests
+of a folder converted with 1.2.0 until the first re-run with this version. Limit: the manifest was written at the end
+of the run, so a change of the file between its checks and the end of that run is not seen.
+
+**Worker processes** (`--jobs N` or `convert.jobs: N`; default 1). With N above 1, `convert` runs up to N source
+files at a time, each in its own worker process; the number of processes is never larger than the number of source
+files to convert. A worker opens one source file, converts and verifies its series one after another with the same
+code and every check of a run with one job (steps 1 to 4 above, the resume rule included), and closes it. Nothing
+is shared between workers: each starts its own Java virtual machine with the heap of `jvm_heap`, and writes only the
+files of its own series (`<folder>/tif/`, `<folder>/meta/`, `_superseded/`). `jvm_heap` (`1g` in the template) must
+hold the metadata of the whole source file while one series is built from it: when the OME-XML of a file has more
+characters than the heap has bytes / 100, `run.log` has a `WARNING` line for that file before its series, with a
+suggested `jvm_heap` of at least 2 x characters x 100 bytes (a rule of thumb; on a `.lif` of about 1000
+series with 21 million characters of OME-XML, for which it suggests `4g`, `1g` failed series and both `4g` and `8g`
+converted all of them).
+
+* *One writer.* Only the process that was started writes `run.log`, `source_hashes.csv` and the manifests. A worker
+  sends it the log lines, the source hash rows and the counts of its file.
+* *Same results.* These are applied in the order of the catalogue, whatever order the workers finish in, so the
+  counts, the rows of `source_hashes.csv` and the order of the lines in `run.log` are those of a run with one job.
+  Every `.ome.tif` and `proj.npz` has the same bytes as with one job (with `--identical-bytes`; without it the
+  embedded run record differs between any two runs). The fields that differ are those that differ between any two
+  runs: the times (`converted_utc`, `seconds` and the timings of a record, the time stamps of `run.log`), the run
+  id and creation time of a manifest and its size and SHA-256 of the files that hold such times, and the command
+  line in `run_config.used.yaml`.
+* *Order where it matters.* A source file that reads the outputs of another source file (a projection made by the
+  acquisition software, which takes channel names from its parent series, section 3.1) starts only when the other
+  file is finished.
+* *Log.* `run.log` first says how many worker processes run, then, per source file, one line
+  `[file i/n] <path>: k series`. Every line of a file starts with its `[file i/n]` mark and is written whole; its
+  time stamp is the time at which the worker made it. The lines of the first unfinished file of the catalogue
+  appear as they are made; the lines of a later file are held and appear together when every file before it is
+  finished, so a long first file delays the lines, not the work, of the others. With one job the log has no such
+  marks and is as before. What Java or a library prints directly to the console of a worker is not in `run.log`
+  (nor is it with one job).
+* *A worker that stops.* A file that cannot be opened and a series that fails are reported as with one job. If a
+  worker process ends without reporting (out of memory, ended by the operating system or by a person), the series of
+  its file that it had not reported are counted as failed, `run.log` names the process, its exit code and the file
+  ("ERROR worker process ..."), the other files go on (a new worker is started while files are left), and the run
+  ends with exit code 1. The file is not tried again in the same run. The next run converts what is missing: a
+  series whose record and OME-TIFF were complete is "already done" by the resume rule above, and an output that was
+  left half written has no record with its SHA-256 and is converted again.
+* *Memory and threads.* Each job costs about the memory of one whole run with one job (the Java heap up to
+  `jvm_heap`, plus the planes and the projection in Python), and the process that was started stays in memory with
+  its own idle Java virtual machine. Each job needs its own `jvm_heap`: when a file needs a larger value (the
+  `WARNING` line above; in the test above `4g` added 2.2 GiB and `8g` 3.7 to 4.0 GiB of peak memory per process), N times that
+  memory must fit the memory of the computer, or N is to be lowered. A series that runs out of Java heap
+  (`java.lang.OutOfMemoryError`) is
+  converted once more in the same run after its source file was closed and opened again (`RETRY ...` in
+  `run.log`; the summary line then reads `ok K (k after a retry for Java heap)`), with one job as with several;
+  this helps only when the heap is close to enough. If it fails again, its `ERROR` line and the `reason` in its
+  `<name>.conversion.json` name the step, `jvm_heap`, the length of the OME-XML of the file and the value to
+  raise `jvm_heap` to. `tiff.threads` is used by every worker as configured (the bytes do not depend
+  on it); when jobs x `tiff.threads` is more than the logical processors, `run.log` says so, and a lower
+  `tiff.threads` may then serve as well. Sources on one slow disk or a network share may gain little from more
+  jobs. Other steps (`catalog`, `render`, `analyse`, `report`) do not use this setting.
+
+Measured on 2026-12-20 on one computer (Windows, 6 cores / 12 logical processors, 16 GB of memory, sources and
+outputs on one NVMe solid-state disk): 12 public sample files (`.lif`, `.czi`, `.nd2`, `.vsi`; 28 series),
+`--steps catalog,convert --identical-bytes`, `jvm_heap: 1g`, `tiff.threads: 8`, two runs per setting. The time is
+that of the whole command. The memory is the largest sum of the resident memory of all processes of the run, read
+every 0.5 s; memory shared between processes is counted once per process, so the sum is an upper estimate.
+
+| jobs | processes | time, run 1 (s) | time, run 2 (s) | peak memory, run 1 (MiB) | peak memory, run 2 (MiB) |
+|---|---|---|---|---|---|
+| 1 | 1 | 1430 | 1283 | 1405 | 1416 |
+| 2 | 3 | 1042 | 906 | 2146 | 1937 |
+| 4 | 5 | 522 | 541 | 2841 | 3422 |
+
+All six runs ended with exit code 0 and 28 series converted, and all 56 `.ome.tif` and `proj.npz` files had the
+same SHA-256 in every run. The peaks with 2 and 4 jobs were below 2 and 4 times that of one job, because the
+files did not need their largest memory at the same time; do not plan on that. Two runs per setting do not give a spread: the two runs with one job differ by 10 %.
+The files differ much in size, so the gain depends on the folder: with one file much larger than the others, the
+run is as long as that file. Not measured: other computers, Linux and macOS, more than 4 jobs, larger files, a
+slow disk or a network share, and 4 jobs with a lower `tiff.threads`.
 
 **What the three readers share** (since 1.2.0). Checked on 2026-12-13 in the pinned LmProc environment on Linux
 x86-64: the metadata of the installed packages, the bytecode of the Bio-Formats 8.0.0 jar (`javap`), and a trace of
@@ -438,8 +561,8 @@ Reads the catalogue, the conversion sidecars and the tables of the other steps; 
 
 | File | Content |
 |---|---|
-| `conversion_log.csv` | one row per series: status, verification, size, time, and the check of the pixel size (`pixel_size_check`, `pixel_size_policy`, and for X and Y both values and their relative difference; `not recorded` for a record written before the check) |
-| `worked_up_images.csv` | final list of processed images (series whose conversion status is `ok` only): folder, image, source, instrument, dimensions, channels, pixel size, date, files, `naming_status` |
+| `conversion_log.csv` | one row per series: status, verification (with `second_decoder`: `identical`, `MISMATCH`, `not compared` or `not recorded`), size, time, and the check of the pixel size (`pixel_size_check`, `pixel_size_policy`, and for X and Y both values and their relative difference; `not recorded` for a record written before the check) |
+| `worked_up_images.csv` | final list of processed images (series whose conversion status is `ok` only): folder, image, source, format of the source file (column `instrument`; the microscope is not determined), dimensions, channels, pixel size, date, files, `naming_status` |
 | `worked_up_images_not_ok.csv` | the same columns for every other series to convert (`FAILED_VERIFICATION`, `NOT_RUN`, ...); these are not processed images |
 | `channel_table.csv` | every channel: vendor name, role, colour, rule, detector, dye, gating, and `carries_fusion` (filled only for series whose label begins with a `constructs.primary_label_prefixes` entry: `yes (<first word of the label>)` for the FL channel of the rule's `fp_channel` colour, `no fusion` for the other FL channels) |
 | `metadata_corrections.csv` | every OME field filled or corrected, per series |
@@ -450,8 +573,8 @@ Reads the catalogue, the conversion sidecars and the tables of the other steps; 
 | `folder_date_issues.csv` | folder-name dates matching none of the folder's dated images (`FOLDER_DATE_MISMATCH`) and undated series (`NODATE`) |
 | `sessions_status.csv` | the rows of `sessions.csv`; unconfirmed rows are TODO |
 | `display_ranges.csv`, `png_skipped.csv`, `scale_bars.csv`, `scale_bar_missing.csv`, `access_denied.csv`, `excluded_paths.csv` | copies of the tables of `catalog` and `render` |
-| `summary.json` | counts, bytes, series classes and actions, scale-bar counts, TODO session rows, sources, versions |
-| `METHODS_batch_conversion.md` | methods paragraph generated from the run's own counts and versions |
+| `summary.json` | counts (with `second_decode_of_series_converted_ok`: of the series converted ok, how many a second decoder compared and found identical, how many it did not compare, and `source_formats_of_series_converted_ok`: source files per format), bytes, series classes and actions, scale-bar counts, TODO session rows, sources, versions |
+| `METHODS_batch_conversion.md` | methods paragraph generated from the run's own counts and versions; it does not name the microscope and ends with a `TODO` line for it |
 
 ### 3.6 Tools (`lmproc/tools/`)
 
@@ -459,9 +582,16 @@ Reads the catalogue, the conversion sidecars and the tables of the other steps; 
   into `<work_dir>/reports/`): `qa_series_status.csv` (every series to convert: conversion and analysis status, reason
   for anything not ok), `qa_scale_bars.csv` (every PNG under each converted series' `png/` folder and every analysis
   figure: bar present or reason), `flim_fit_summary.csv` (one row per FLIM acquisition × channel × fit type; a run
-  without FLIM gives the header only) and `qa_summary.json`. Exit code 0 when every series is converted and
-  analysed with status `ok`; 1 when at least one is not (listed in `qa_series_status.csv`); 2 when `work_dir` is
-  inside the repository.
+  without FLIM gives the header only) and `qa_summary.json`. It checks every series that the catalogue has to
+  convert, unless it is given `--match`, `--match-base` or `--limit`: these select series exactly as on
+  `python -m lmproc` (the same function, on the same catalogue), so after a run limited with them, give
+  `qa_full_run` the same options to check only the series that the run selected. Without them, a series that no run
+  has converted counts as not ok, with conversion status `NOT_CONVERTED`, and the message names how many of the
+  series not ok were not run. `qa_summary.json` records the options (`scope`), `series_in_catalogue_to_convert`,
+  `series_to_convert` (in the scope) and `conversion_not_run`. Exit code 0 when every series in the scope is
+  converted and analysed with status `ok`; 1 when at least one is not (listed in `qa_series_status.csv`), or when
+  the scope holds no series (nothing was checked); 2 when `work_dir` is inside the repository, or for an invalid
+  `--match` or `--match-base` or a negative `--limit`.
 - **`crosscheck_lif`**: for every `.lif` series to convert, decodes every plane with Bio-Formats and with liffile (no
   code in common with Bio-Formats; section 3.2, "What the three readers share") and compares SHA-256 per plane,
   with the function that `convert` runs (section 3.2,

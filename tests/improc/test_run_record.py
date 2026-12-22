@@ -28,8 +28,14 @@ installed)
       output gives 1 and names that file; a changed run record is printed with its class and gives 0; a missing
       manifest, a folder without one and an unreadable manifest give 2; a manifest whose "files" is not a
       non-empty list ([], {}, "", null, a number, absent; also a manifest that is a JSON list) gives 2 and is
-      never reported OK, and check_manifest/verify_manifest raise ValueError for it; superseded manifests are
-      left out unless --include-superseded;
+      never reported OK, and check_manifest/verify_manifest raise ValueError for it; a file that only the
+      manifest of an earlier run lists (kept in `_superseded`) is checked once, as it lies in the folder, against
+      the newest manifest that lists it (a second run that rewrites one file or only a record, nested output
+      folders, also when both list the file, a missing file, the archived layout, a manifest without
+      run.created_utc, a folder with superseded manifests only, an unreadable superseded manifest); a file that a
+      later run replaced is reported only with --include-superseded, which checks every superseded manifest in
+      full; so is <base>.FAILED.ome.tif once a newer manifest lists <base>.ome.tif, and nothing else that is
+      missing or changed is hidden by that;
     * a manifest that cannot be written: write_run_manifests returns it in `.failed` (and still writes the
       others).
 How to run (repository root; either environment)
@@ -41,6 +47,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -484,6 +491,338 @@ class TestVerifyCommand(Isolated):
         code, so, _ = verify_cli(out, "--include-superseded")
         self.assertEqual(code, 1, so)                          # correct for the earlier manifest: t.csv was replaced
         self.assertRegex(so, r"CHANGED\s+data\s+t\.csv")
+
+    # ---- a file that only the manifest of an earlier run lists --------------------------------------------
+    def later_run(self, out: Path, files: dict, created: str | None = None, step="convert") -> Path:
+        """A run that writes `files` (relative path -> bytes) into `out` and lists only these in its manifest;
+        the manifest that was there is moved to _superseded/, as every command line does. created: its
+        run.created_utc (given where two runs of one test must not fall into one second of the clock)."""
+        pv.start_run(None)
+        for rel, data in files.items():
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            (out / rel).write_bytes(data)
+        run = pv.run_record()
+        if created:
+            run = dict(run, created_utc=created)
+        return pv.write_manifest(out, [out / rel for rel in files], pv.record("lmproc", step), run)
+
+    @staticmethod
+    def flagged(so: str) -> list:
+        """The paths of the lines `  CHANGED|MISSING|changed  <class>  <path>`, in the order printed."""
+        return [ln.split()[2] for ln in so.splitlines() if ln.strip().startswith(("CHANGED", "MISSING", "changed"))]
+
+    def superseded(self, out: Path) -> list:
+        return sorted(p for p in (out / "_superseded").rglob("*" + pv.MANIFEST_NAME))
+
+    def test_second_run_rewrites_one_file_and_the_other_is_still_checked(self):
+        out = self.dir / "out"
+        self.later_run(out, {"tif/a.ome.tif": b"A" * 100, "tif/b.ome.tif": b"B" * 100})
+        self.later_run(out, {"tif/b.ome.tif": b"b" * 100})              # the second run rewrites b only
+        code, so, se = verify_cli(out)
+        self.assertEqual(code, 0, so + se)
+        old = self.superseded(out)[0].relative_to(out).as_posix()
+        self.assertIn(f"manifest {old}: 1 of 2 files checked (listed in no newer manifest) (1 data, 0 run-record)",
+                      so)
+        self.assertIn("verify: 2 manifest(s), 2 files; 0 data file(s) changed, 0 missing; 0 run-record file(s) "
+                      "changed (not counted); 1 file(s) checked against an earlier run's manifest: OK", so)
+        self.assertNotIn("not checked", so)
+        (out / "tif/a.ome.tif").write_bytes(b"X" * 100)                 # a changes later; the size is the same
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 1, so)
+        self.assertEqual(self.flagged(so), ["tif/a.ome.tif"], so)       # b is not reported
+        self.assertRegex(so, r"CHANGED\s+data\s+tif/a\.ome\.tif")
+        self.assertIn("DIFFERENCES FOUND", so)
+
+    def test_second_run_rewrites_only_a_record_and_the_data_are_still_checked(self):
+        out = self.dir / "out"
+        first = {"s/tif/x.ome.tif": b"II*\x00" + bytes(64), "s/proj/x.proj.npz": b"PK" + bytes(30),
+                 "s/meta/x.conversion.json": b'{"status": "ok"}'}
+        self.later_run(out, first)
+        self.later_run(out, {"s/meta/x.conversion.json": b'{"status": "ok", "output_sha256": "00"}'})
+        code, so, se = verify_cli(out)
+        self.assertEqual(code, 0, so + se)
+        self.assertIn(f"manifest {pv.MANIFEST_NAME}: 1 files (0 data, 1 run-record)", so)
+        self.assertIn("2 of 3 files checked (listed in no newer manifest) (2 data, 0 run-record)", so)
+        self.assertIn("verify: 2 manifest(s), 3 files;", so)
+        self.assertIn("; 2 file(s) checked against an earlier run's manifest", so)
+        self.assertEqual(self.flagged(so), [])                          # the rewritten record is not held against
+        data = bytearray((out / "s/tif/x.ome.tif").read_bytes())        # the earlier manifest
+        data[20] ^= 1
+        (out / "s/tif/x.ome.tif").write_bytes(bytes(data))
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 1, so)
+        self.assertEqual(self.flagged(so), ["s/tif/x.ome.tif"], so)
+
+    def test_file_replaced_by_a_later_run_is_reported_only_with_include_superseded(self):
+        out = self.dir / "out"
+        self.later_run(out, {"a.csv": b"1\n", "b.csv": b"1\n"}, created="2030-01-01T00:00:00+00:00")
+        self.later_run(out, {"b.csv": b"2\n"}, created="2030-01-02T00:00:00+00:00")
+        self.later_run(out, {"b.csv": b"3\n", "c.csv": b"3\n"}, created="2030-01-03T00:00:00+00:00")
+        code, so, se = verify_cli(out)
+        self.assertEqual(code, 0, so + se)                              # b: the current manifest lists the new one
+        self.assertEqual(self.flagged(so), [])
+        self.assertIn("1 of 2 files checked (listed in no newer manifest)", so)      # a, from the first run
+        self.assertIn("verify: 2 manifest(s), 3 files;", so)
+        self.assertIn("; 1 file(s) checked against an earlier run's manifest", so)
+        self.assertIn("; 1 superseded manifest(s) not checked (--include-superseded)", so)   # the second: b only
+        code, so, _ = verify_cli(out, "--include-superseded")
+        self.assertEqual(code, 1, so)                                   # every manifest in full, in its own right
+        self.assertEqual(self.flagged(so), ["b.csv", "b.csv"], so)
+        self.assertIn("verify: 3 manifest(s), 5 files; 2 data file(s) changed", so)
+        self.assertNotIn("earlier run's manifest", so)
+
+    def test_newest_superseded_manifest_that_lists_a_file_is_the_one_used(self):
+        """Three runs write a; the third manifest is superseded by a run that writes b. a is checked against the
+        third (the newest that lists it), whatever the names of the superseded manifests sort to."""
+        out = self.dir / "out"
+        self.later_run(out, {"a.csv": b"1\n"}, created="2030-01-03T00:00:00+00:00")
+        self.later_run(out, {"a.csv": b"2\n"}, created="2030-01-01T00:00:00+00:00")      # clock set back: older
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 0, so)                                   # the current manifest wins over any date
+        self.later_run(out, {"b.csv": b"9\n"}, created="2030-01-04T00:00:00+00:00")
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 1, so)                                   # by created_utc the first is the newer:
+        self.assertEqual(self.flagged(so), ["a.csv"], so)               # a is no longer what that run wrote
+        (out / "a.csv").write_bytes(b"1\n")
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 0, so)
+        self.assertIn("; 1 file(s) checked against an earlier run's manifest; 1 superseded manifest(s) not checked",
+                      so)
+
+    def test_manifest_without_created_utc_is_ordered_by_the_stamp_in_its_name(self):
+        out = self.dir / "out"
+        sup = out / "_superseded"
+        sup.mkdir(parents=True)
+        (out / "a.csv").write_bytes(b"2\n")
+        (out / "b.csv").write_bytes(b"9\n")
+
+        def manifest(path, content, run=None):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            doc = {"files": [{"path": "a.csv", "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}]}
+            if run:
+                doc["run"] = run
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            return path
+
+        first = manifest(sup / ("20300101T000000Z_aaaaaa__" + pv.MANIFEST_NAME), b"1\n",
+                         {"created_utc": "2031-01-01T00:00:00+00:00"})  # one has a date, the other none: by name
+        second = manifest(sup / "20300102T000000Z" / pv.MANIFEST_NAME, b"2\n")
+        (out / pv.MANIFEST_NAME).write_text(json.dumps({"files": [
+            {"path": "b.csv", "size": 2, "sha256": hashlib.sha256(b"9\n").hexdigest()}]}), encoding="utf-8")
+        os.utime(second, ns=(1, 1))                                     # the file time does not decide
+        code, so, se = verify_cli(out)
+        self.assertEqual(code, 0, so + se)
+        self.assertIn(f"manifest _superseded/20300102T000000Z/{pv.MANIFEST_NAME}: 1 of 1 files checked", so)
+        self.assertNotIn(first.name, so)
+        self.assertIn("; 1 superseded manifest(s) not checked", so)
+        (out / "a.csv").write_bytes(b"1\n")                            # what the older manifest lists
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 1, so)
+        self.assertEqual(self.flagged(so), ["a.csv"], so)
+
+    def test_nested_output_folders_every_path_is_checked_once(self):
+        """A work folder inside the output folder, each with a current and a superseded manifest. Both list a
+        path of the same name (t.csv); each is resolved against the base of its own manifest."""
+        out = self.dir / "out"
+        work = out / "_pipeline"
+        self.later_run(out, {"tif/a.ome.tif": b"A" * 50, "tif/b.ome.tif": b"B" * 50, "t.csv": b"out 1\n"})
+        self.later_run(work, {"catalog.csv": b"c 1\n", "t.csv": b"work 1\n", "plan.csv": b"p 1\n"})
+        self.later_run(out, {"tif/b.ome.tif": b"b" * 50})
+        self.later_run(work, {"catalog.csv": b"c 2\n"})
+        code, so, se = verify_cli(out)
+        self.assertEqual(code, 0, so + se)
+        self.assertEqual(self.flagged(so), [])
+        lines = [ln for ln in so.splitlines() if ln.startswith("manifest ")]
+        self.assertEqual(len(lines), 4, so)
+        self.assertEqual(sum("2 of 3 files checked (listed in no newer manifest) (2 data, 0 run-record)" in ln
+                             for ln in lines), 2, so)
+        self.assertTrue(any(ln.startswith("manifest _pipeline/_superseded/") for ln in lines), so)
+        self.assertIn("verify: 4 manifest(s), 6 files;", so)             # six files lie there; each once
+        self.assertIn("; 4 file(s) checked against an earlier run's manifest: OK", so)
+        self.assertNotIn("not checked", so)
+        (work / "t.csv").write_bytes(b"work 2\n")                       # the t.csv of the work folder only
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 1, so)
+        self.assertEqual(self.flagged(so), ["t.csv"], so)
+        block = so[so.index("manifest _pipeline/_superseded/"):]
+        self.assertRegex(block.splitlines()[1], r"CHANGED\s+data\s+t\.csv")
+        code, so, _ = verify_cli(work)                                  # the work folder alone
+        self.assertEqual(code, 1, so)
+        self.assertIn("verify: 2 manifest(s), 3 files; 1 data file(s) changed", so)
+
+    def test_file_listed_only_in_a_superseded_manifest_is_missing(self):
+        out = self.dir / "out"
+        self.later_run(out, {"tif/a.ome.tif": b"A" * 100, "tif/b.ome.tif": b"B" * 100})
+        self.later_run(out, {"tif/b.ome.tif": b"b" * 100})
+        (out / "tif/a.ome.tif").unlink()
+        code, so, _ = verify_cli(out)
+        self.assertEqual(code, 1, so)
+        self.assertRegex(so, r"MISSING\s+data\s+tif/a\.ome\.tif")
+        self.assertEqual(self.flagged(so), ["tif/a.ome.tif"], so)
+        self.assertIn("0 data file(s) changed, 1 missing", so)
+
+    BAD, GOOD, REC = "s/tif/x.FAILED.ome.tif", "s/tif/x.ome.tif", "s/meta/x.conversion.json"
+
+    def failed_then_converted(self) -> Path:
+        """What LmProc `convert` leaves: run 1 writes x.FAILED.ome.tif (a check failed), its record and y; run 2
+        converts x again, moves the failed file to tif/_superseded/ and writes x.ome.tif and its record."""
+        out = self.dir / "out"
+        self.later_run(out, {self.BAD: b"bad" * 30, self.REC: b"failed", "s/tif/y.ome.tif": b"Y" * 90},
+                       created="2030-01-01T00:00:00+00:00")
+        aside = out / "s/tif/_superseded" / "20300102T000000Z__x.FAILED.ome.tif"
+        aside.parent.mkdir()
+        (out / self.BAD).rename(aside)
+        self.later_run(out, {self.GOOD: b"good" * 30, self.REC: b"ok"}, created="2030-01-02T00:00:00+00:00")
+        return out
+
+    def test_failed_conversion_converted_by_a_later_run_is_not_missing(self):
+        out = self.failed_then_converted()
+        code, so, se = verify_cli(out)
+        self.assertEqual((code, self.flagged(so)), (0, []), so + se)
+        self.assertIn("1 of 3 files checked (listed in no newer manifest) (1 data, 0 run-record)", so)       # y
+        self.later_run(out, {"t.csv": b"1\n"}, created="2030-01-03T00:00:00+00:00")     # both manifests superseded
+        code, so, se = verify_cli(out)
+        self.assertEqual((code, self.flagged(so)), (0, []), so + se)
+        code, so, _ = verify_cli(out, "--include-superseded")           # the first manifest in its own right
+        self.assertEqual((code, self.flagged(so)), (1, [self.REC, self.BAD]), so)
+
+    def test_replaced_failed_conversion_hides_no_missing_or_changed_file(self):
+        """The good file and every other file are still checked, with the good file in the current manifest and in
+        a superseded one; a failed file that is still in its place is checked too."""
+        for later in (False, True):
+            for path, change in ((self.GOOD, None), (self.GOOD, b"GOOD" * 30), (self.GOOD, b"g"),
+                                 ("s/tif/y.ome.tif", None), ("s/tif/y.ome.tif", b"Z" * 90), (self.BAD, b"BAD" * 30)):
+                with self.subTest(later=later, path=path, change=change):
+                    out = self.failed_then_converted()
+                    if later:
+                        self.later_run(out, {"t.csv": b"1\n"}, created="2030-01-03T00:00:00+00:00")
+                    self.assertEqual(verify_cli(out)[0], 0)
+                    if change is None:
+                        (out / path).unlink()
+                    else:
+                        (out / path).write_bytes(change)
+                    code, so, _ = verify_cli(out)
+                    self.assertEqual((code, self.flagged(so)), (1, [path]), so)
+                    self.assertIn("MISSING" if change is None else "CHANGED", so)
+                    shutil.rmtree(out)
+
+    def test_failed_conversion_that_nothing_replaced_is_missing(self):
+        """x.FAILED.ome.tif is gone and no NEWER manifest lists x.ome.tif: none lists it, only an older one does
+        (converted, then failed when it was converted again), or a newer one lists it in another folder. Or
+        nothing shows that it was a failed conversion of x: a source named "x.FAILED" that converted well gives the
+        same file name, with a record of its own, also beside a failed conversion of a source named "x"."""
+        out = self.dir / "out"
+        bad = {self.BAD: b"b", self.REC: b"failed"}
+        own = {self.BAD: b"b", "s/meta/x.FAILED.conversion.json": b"ok"}
+        cases = {"no good file": [bad, {"t.csv": b"1"}],
+                 "good file is older": [{self.GOOD: b"g"}, bad, {"t.csv": b"1"}],
+                 "good file of another folder": [bad, {"r/tif/x.ome.tif": b"g"}],
+                 "good file of another name": [bad, {"s/tif/x2.ome.tif": b"g"}],
+                 "no record": [{self.BAD: b"b"}, {self.GOOD: b"g"}],
+                 "a source named x.FAILED": [own, {self.GOOD: b"g", self.REC: b"ok"}],
+                 "sources named x and x.FAILED": [{**own, self.REC: b"failed"}, {self.GOOD: b"g", self.REC: b"ok"}]}
+        for name, runs in cases.items():
+            with self.subTest(name):
+                for day, files in enumerate(runs, 1):
+                    self.later_run(out, files, created=f"2030-01-0{day}T00:00:00+00:00")
+                (out / self.BAD).unlink()
+                code, so, _ = verify_cli(out)
+                self.assertEqual((code, self.flagged(so)), (1, [self.BAD]), so)
+                shutil.rmtree(out)
+
+    def test_good_file_replaced_by_a_failed_conversion_is_missing(self):
+        """The other way round: the file that passed was moved aside and a failed one lies in its place. The folder
+        no longer holds the verified output, so that is reported."""
+        out = self.dir / "out"
+        self.later_run(out, {self.GOOD: b"g"}, created="2030-01-01T00:00:00+00:00")
+        (out / self.GOOD).unlink()
+        self.later_run(out, {self.BAD: b"b"}, created="2030-01-02T00:00:00+00:00")
+        code, so, _ = verify_cli(out)
+        self.assertEqual((code, self.flagged(so)), (1, [self.GOOD]), so)
+
+    def test_file_listed_from_two_nested_output_folders_newest_manifest_wins(self):
+        """in/x is written by a run into the outer folder and later by a run into the inner one; then both folders
+        get a newer manifest without it. The content of the inner run is the right one, for either order of the
+        folder names and also when the manifests are those of 1.1.0 (created_utc in "record", no "run")."""
+        for inner in ("in", "Z_in"):
+            for old_layout in (False, True):
+                with self.subTest(inner=inner, old_layout=old_layout):
+                    out = self.dir / "out"
+                    work = out / inner
+                    for where, files, day in ((out, {inner + "/x.csv": b"1\n"}, 1), (work, {"x.csv": b"2\n"}, 2),
+                                              (work, {"w.csv": b"w\n"}, 3), (out, {"o.csv": b"o\n"}, 4)):
+                        self.later_run(where, files, created=f"2030-01-0{day}T00:00:00+00:00")
+                    if old_layout:
+                        for m in out.rglob("*" + pv.MANIFEST_NAME):
+                            doc = json.loads(m.read_text(encoding="utf-8"))
+                            doc["record"]["created_utc"] = doc.pop("run")["created_utc"]
+                            m.write_text(json.dumps(doc), encoding="utf-8")
+                    code, so, se = verify_cli(out)
+                    self.assertEqual((code, self.flagged(so)), (0, []), so + se)
+                    self.assertIn("verify: 3 manifest(s), 3 files;", so)            # x once, from the inner folder
+                    (work / "x.csv").write_bytes(b"1\n")               # what the older, outer manifest lists
+                    code, so, _ = verify_cli(out)
+                    self.assertEqual((code, self.flagged(so)), (1, ["x.csv"]), so)
+                    shutil.rmtree(out)
+
+    def test_archived_layout_the_file_in_the_folder_is_checked_not_the_archived_copy(self):
+        """_superseded/<UTC>/improc_manifest.json with copies of the tables beside it, as the LmProc catalogue
+        step keeps them. Checked in full (--include-superseded) the copy beside the manifest is read; by default
+        the question is whether the file in the folder is still what was written."""
+        work = self.dir / "work"
+        self.later_run(work, {"catalog.csv": b"c 1\n", "plan.csv": b"p 1\n"})
+        arch = work / "_superseded" / "20300101T000000Z"
+        arch.mkdir(parents=True)
+        for name in ("catalog.csv", pv.MANIFEST_NAME):                  # copied aside; the tables stay
+            (arch / name).write_bytes((work / name).read_bytes())
+        (work / pv.MANIFEST_NAME).unlink()
+        self.later_run(work, {"catalog.csv": b"c 2\n"})                 # the next run rewrites the catalogue
+        code, so, se = verify_cli(work)
+        self.assertEqual(code, 0, so + se)
+        self.assertIn(f"manifest _superseded/20300101T000000Z/{pv.MANIFEST_NAME}: 1 of 2 files checked "
+                      "(listed in no newer manifest) (1 data, 0 run-record)", so)
+        self.assertIn("verify: 2 manifest(s), 2 files;", so)
+        (arch / "plan.csv").write_bytes(b"p 1\n")                       # an archived copy of plan.csv, unchanged
+        (work / "plan.csv").write_bytes(b"p 2\n")                       # the delivered plan.csv changes
+        code, so, _ = verify_cli(work)
+        self.assertEqual(code, 1, so)
+        self.assertEqual(self.flagged(so), ["plan.csv"], so)
+        code, so, _ = verify_cli(work, "--include-superseded")          # as before: the archived copies are read
+        self.assertEqual(code, 0, so)
+        self.assertEqual(self.flagged(so), [])
+
+    def test_folder_with_superseded_manifests_only_is_checked(self):
+        out = self.dir / "out"
+        self.later_run(out, {"a.csv": b"1\n"})
+        sup = out / "_superseded"
+        sup.mkdir()
+        (out / pv.MANIFEST_NAME).rename(sup / ("20300101T000000Z_abcdef__" + pv.MANIFEST_NAME))
+        code, so, se = verify_cli(out)
+        self.assertEqual(code, 0, so + se)
+        self.assertIn("verify: 1 manifest(s), 1 files;", so)
+        self.assertIn("; 1 file(s) checked against an earlier run's manifest: OK", so)
+        (out / "a.csv").write_bytes(b"2\n")
+        self.assertEqual(verify_cli(out)[0], 1)
+
+    def test_unreadable_superseded_manifest_is_2(self):
+        out = self.dir / "out"
+        self.later_run(out, {"a.csv": b"1\n", "b.csv": b"1\n"})
+        self.later_run(out, {"b.csv": b"2\n"})
+        old = self.superseded(out)[0]
+        good = old.read_text(encoding="utf-8")
+        entry = json.loads(good)["files"][0]
+        for text in ("{not json", json.dumps({"files": []}), json.dumps({"record": {}}),
+                     json.dumps({"files": [{k: v for k, v in entry.items() if k != "sha256"}]}),
+                     json.dumps({"files": [dict(entry, path=None)]}), json.dumps({"files": [dict(entry, path=7)]})):
+            with self.subTest(text=text[:30]):
+                old.write_text(text, encoding="utf-8")
+                code, so, se = verify_cli(out)
+                self.assertEqual(code, 2, so + se)
+                self.assertIn("cannot read", se)
+                self.assertIn(old.name, se)
+                self.assertNotIn("OK", so)
+        old.write_text(good, encoding="utf-8")
+        self.assertEqual(verify_cli(out)[0], 0)
 
     def test_module_entry_point(self):
         out = self.run_folder(self.FILES)
