@@ -17,6 +17,7 @@ Events (tuples), in the order in which one job produces their effects:
     ("skip", n)             n series already done
     ("second", status)      the second-decode status of one series that is ok or already done
     ("hash", row)           a source file hashed in this run: path, bytes, mtime, sha256 (a row of source_hashes.csv)
+    ("source", row)         what lmproc/complete.py found for the source file (a row of source_checks.csv)
     ("ok",)                 one series converted and verified
     ("retried",)            that series passed when it was converted once more, after the Java heap ran out
     ("fail", n)             n series failed or not verified
@@ -30,6 +31,8 @@ import os
 from multiprocessing.connection import wait
 
 from improc import provenance as _prov
+
+from . import complete
 
 # Called in every worker process before its Java virtual machine starts (a function of a module that the worker
 # can import, or None). The tests use it to replace the reader and the conversion; a run leaves it None.
@@ -78,6 +81,52 @@ def heap_warning(path: str, characters, largest_heap: int, jvm_heap) -> str:
             f"({largest_heap / 2 ** 20:.0f} MiB; jvm_heap: {jvm_heap}). Series of this file may fail with "
             f"java.lang.OutOfMemoryError. Set jvm_heap to at least {gib}g (2 x {characters:,} characters x "
             f"{HEAP_BYTES_PER_CHARACTER} bytes, rounded up to whole GiB); {HEAP_JOBS} The conversion goes on.")
+
+
+def check_source(path: str) -> dict:
+    """complete.check(path); a file that cannot be read here is "not checked" (opening it will name the error)."""
+    try:
+        return complete.check(path)
+    except OSError as e:
+        return {"outcome": complete.NOT_CHECKED, "reason": f"the file could not be read: {e}"[:300],
+                "missing_bytes": None, "zero_bytes_at_end": 0, "warning": "", "file": path}
+
+
+def refuse_source(path: str, records: list, found: dict, versions: dict, known, digest, emit, log) -> None:
+    """No series of an incomplete source file is converted; each is counted as failed.
+
+    An output that an earlier run made from this same incomplete file can hold wrong planes, although its record says
+    "ok" (up to 1.3.0 nothing asked whether the file was complete): it is moved to _superseded/. So is the output of
+    another source file or series whose name the catalogue gave to this one: its record would show this series as
+    converted. An output that was made from another state of the file is left as it is."""
+    from .convert import is_of_another_series, source_state, write_refusal_record
+    reason = f"the source file is incomplete: {found['reason']}"
+    aside, held, kept = [], [], 0                 # aside, held: (name, what the output is)
+    for r in records:
+        other = is_of_another_series(r)
+        same = other or source_state(r, known, digest)[0] == "same"
+        got = write_refusal_record(r, reason, found, versions, set_aside=same)
+        what = ("this output is the image of another source file or series" if other else
+                "an earlier run made this output from the incomplete file, so planes can be wrong")
+        if got == "set aside":
+            aside.append((f"{r['out_folder']}/{r['out_base']}", what))
+        elif got == "held":
+            held.append((f"{r['out_folder']}/{r['out_base']}", what))
+        kept += got == "kept"
+    emit("fail", len(records))
+    log(f"ERROR {path}: {reason}. {len(records)} series not converted. Copy the file again from where it was first saved "
+        "and compare the two. If no complete file exists, convert.on_incomplete_source: convert converts what is there")
+    for name, what in aside:
+        log(f"SET ASIDE {name}: {what}; "
+            "it is now in _superseded/. PNGs and analysis files made from it are still in png/ and analysis/")
+    for name, what in held:
+        log(f"WARNING {name}: {what}, and it could "
+            "not be moved to _superseded/ (is it open in another program?). Its record no longer says ok; do not use it")
+    if kept:
+        log(f"{kept} output(s) of an earlier conversion of {path} are left as they are: they were not made from the file "
+            "as it is now, or their records do not show from which file")
+
+
 def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dict, hcache: dict, emit) -> None:
     """Convert the series `records` (catalogue rows, in order) of the source file `path`.
 
@@ -86,15 +135,63 @@ def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dic
     from . import bf
     from . import convert as cv
     from .bf import Source
-    from .convert import (RESUME_ADOPTED, RESUME_CHANGED, RESUME_NO_HASH, convert_series, file_sha256,
-                          recorded_second_decode, resume_state, second_decode_status)
+    from .convert import (RESUME_ADOPTED, RESUME_CHANGED, RESUME_NO_HASH, RESUME_OTHER_SERIES, RESUME_SOURCE_CHANGED,
+                          convert_series, file_sha256, recorded_second_decode, resume_state, second_decode_status, source_state)
 
     def log(text):
         emit("log", dt.datetime.now(), text)
 
+    read_now = set()                              # what --force has read here: it trusts no digest of an earlier run
+
+    def digest(f):
+        """SHA-256 of a source file; read once per run, and not again in later runs while size and time stay. With
+        --force the file is read in any case: it can have been replaced by one of the same size and time."""
+        st = os.stat(f)
+        k = (f, st.st_size, st.st_mtime)
+        if k not in hcache or (force and k not in read_now):
+            hcache[k] = file_sha256(f)
+            read_now.add(k)
+            emit("hash", dict(path=f, bytes=st.st_size, mtime=st.st_mtime, sha256=hcache[k]))
+        return hcache[k]
+
+    def known(f, size, mtime):
+        k = (f, size, mtime)
+        return hcache.get(k) if not force or k in read_now else None
+
+    # Is the source file complete? Asked before Bio-Formats opens it, which can give zeros for bytes that are not there
+    # (lmproc/complete.py).
+    found = check_source(path)
+    emit("source", dict(path=path, series=len(records), outcome=found["outcome"], reason=found["reason"],
+                        missing_bytes=found["missing_bytes"], zero_bytes_at_end=found["zero_bytes_at_end"],
+                        warning=found["warning"]))
+    if found["outcome"] == complete.INCOMPLETE:
+        if ((cfg.get("convert") or {}).get("on_incomplete_source", "refuse")) == "refuse":
+            refuse_source(path, records, found, versions, known, digest, emit, log)
+            return
+        log(f"WARNING {path}: the source file is incomplete: {found['reason']}. It is converted all the same "
+            "(convert.on_incomplete_source: convert); planes can be black, scrambled or missing")
+    elif found["warning"]:
+        log(f"WARNING {path}: {found['warning']}. Compare the file with the one that the microscope saved")
+
+    def not_accepted(r, why):
+        """An output with an "ok" record that is not taken as done is named, never passed over. The file is moved
+        aside and the record says so before the new conversion: if that fails or the run is stopped, no table shows
+        the series as converted (KNOWN_ISSUES 52)."""
+        try:
+            moved = cv.write_not_accepted_record(r, why, versions)
+            where = f"is moved to {moved}" if moved else "was not there to move"
+        except OSError as e:
+            where = f"could not be moved to _superseded/ ({e!r})"[:300]
+        log(f"NOT ACCEPTED AS DONE {r['out_folder']}/{r['out_base']}: {why}; converted again, the present file {where}")
+
     rows = []
+    unproven = []                                 # (row, why) of the outputs whose record holds no SHA-256: see below
     for r in records:
         done, why = (False, "") if force else resume_state(r, cfg.get("output_root"))
+        if done:
+            state, text = source_state(r, known, digest)
+            if state == "changed":
+                done, why = False, text
         if done and why.startswith(RESUME_ADOPTED):
             log(f"ACCEPTED AS DONE {r['out_folder']}/{r['out_base']}: {why}; "
                 "the SHA-256 is now in conversion.json")
@@ -102,10 +199,10 @@ def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dic
             emit("second", recorded_second_decode(r))
         else:
             rows.append(r)
-            if why.startswith((RESUME_CHANGED, RESUME_NO_HASH)):
-                # an output with an "ok" record that is not taken as done is named, never passed over
-                log(f"NOT ACCEPTED AS DONE {r['out_folder']}/{r['out_base']}: {why}; converted again, "
-                    "the present file is moved to _superseded/")
+            if why.startswith((RESUME_CHANGED, RESUME_SOURCE_CHANGED, RESUME_OTHER_SERIES)):
+                not_accepted(r, why)
+            elif why.startswith(RESUME_NO_HASH):
+                unproven.append((r, why))
     emit("skip", len(records) - len(rows))
     if not rows:
         return
@@ -144,12 +241,7 @@ def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dic
         used = src.used_files()
         sh = {}
         for f in used:
-            st = os.stat(f)
-            k = (f, st.st_size, st.st_mtime)
-            if k not in hcache:
-                hcache[k] = file_sha256(f)
-                emit("hash", dict(path=f, bytes=st.st_size, mtime=st.st_mtime, sha256=hcache[k]))
-            sh[f] = hcache[k]
+            sh[f] = digest(f)
     except _Stop:
         close_source()
         raise
@@ -157,7 +249,16 @@ def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dic
         close_source()
         emit("fail", len(rows))
         log(f"ERROR opening {path}: {e!r}"[:500])
+        for r in rows:
+            cv.note_failure(r, f"the source file could not be opened: {e!r}"[:500])
+        for r, why in unproven:
+            log(f"NOT ACCEPTED AS DONE {r['out_folder']}/{r['out_base']}: {why}; it could not be converted again, the "
+                "present file and its record stay as they are")
         return
+    # Nothing shows that an output of an earlier version without a SHA-256 is wrong. It is moved aside only now that its
+    # source file could be opened, so that a folder whose source files are not there (another disk, an archive) keeps it.
+    for r, why in unproven:
+        not_accepted(r, why)
     try:
         # Before the first series: the OME-XML text of the file is made (it is kept for the series) and its length
         # is compared with the heap. A file whose length cannot be had is converted without this check.
@@ -176,7 +277,7 @@ def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dic
                 heap_step = None
                 cv.set_step("")
                 try:
-                    rep = convert_series(src, r, cfg, sh, versions)
+                    rep = convert_series(src, r, cfg, sh, versions, source_check=found)
                     ok = rep["status"] == "ok"
                     if ok:
                         emit("ok")
@@ -188,12 +289,18 @@ def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dic
                     log(f"{'OK  ' if ok else 'FAIL'} {r['out_folder']}/{r['out_base']}  "
                         f"{rep['uncompressed_bytes'] / 1e6:.0f}->{rep['output_bytes'] / 1e6:.0f} MB  "
                         f"{rep['seconds']['total']:.0f}s" + (HEAP_RETRY_PASSED if ok and retried else ""))
+                    second = (rep.get("verification") or {}).get("second_decoder") or {}
+                    if ok and second.get("exception"):
+                        # the second decoder began to read this image and could not: worth a look, no failure
+                        log(f"WARNING {r['out_folder']}/{r['out_base']}: not compared by the second decoder: "
+                            f"{second.get('reason')}")
                 except _Stop:
                     raise
                 except Exception as e:
                     if not bf.out_of_java_heap(e):
                         emit("fail", 1)
                         log(f"ERROR {r['out_base']}: {e!r}"[:500])
+                        cv.note_failure(r, repr(e)[:500])
                     elif retried:
                         emit("fail", 1)
                         step = cv.current_step()
@@ -227,6 +334,8 @@ def convert_file(path: str, records: list, force: bool, cfg: dict, versions: dic
                 except Exception as e:
                     emit("fail", len(rows) - n)
                     log(f"ERROR opening {path} again: {e!r}"[:500] + f" ({len(rows) - n} series not converted)")
+                    for r2 in rows[n:]:
+                        cv.note_failure(r2, f"the source file could not be opened again: {e!r}"[:500])
                     return
     finally:
         close_source()

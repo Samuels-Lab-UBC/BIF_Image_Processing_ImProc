@@ -1,9 +1,9 @@
-# ImProc 1.3.0 at the UBC Bioimaging Facility: quick start
+# ImProc 1.3.1 at the UBC Bioimaging Facility: quick start
 
 For staff and users of the UBC Bioimaging Facility (BIF). This repository is the facility copy of
-[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.3.0 (tag `bif-v1.3.0`): the code, tests,
-configuration templates and environments are those of ImProc v1.3.0, unchanged. The earlier copies are the tags
-`bif-v1.2.0` and `bif-v1.0.0`. The facility copy adds this page,
+[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.3.1 (tag `bif-v1.3.1`): the code, tests,
+configuration templates and environments are those of ImProc v1.3.1, unchanged. The earlier copies are the tags
+`bif-v1.3.0`, `bif-v1.2.0` and `bif-v1.0.0`. The facility copy adds this page,
 the instrument and compute notes in [../UBC_RESOURCES.md](../UBC_RESOURCES.md), and a section in the README.
 
 ImProc is licensed under the Apache License, Version 2.0 ([LICENSE](../../LICENSE), [NOTICE](../../NOTICE)): you may
@@ -33,7 +33,7 @@ ImProc runs on the CPU; it does not need the GPU. Any Windows, macOS or Linux co
 ## 1. Get the code (once per release)
 
 ```bat
-git clone --branch bif-v1.3.0 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
+git clone --branch bif-v1.3.1 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
 ```
 
 Run every command below from that folder (the one that holds `README.md`).
@@ -57,7 +57,7 @@ micromamba run -n emproc-<you> python -m unittest discover -s tests/improc -t .
 micromamba run -n emproc-<you> python -m unittest discover -s tests/tools -t .
 ```
 
-An environment made for 1.2.0 can be used as it is: the environment files have not changed. LmProc takes Java and
+An environment made for 1.2.0 or 1.3.0 can be used as it is: the environment files have not changed. LmProc takes Java and
 Bio-Formats only from the environment that runs it, so use the one made from `environment-lmproc.yml` for LmProc.
 
 Each command must end in `OK`; a few tests that need another operating system or an optional package may be
@@ -97,18 +97,31 @@ run inside Dragonfly only ([macros/emproc/README.md](../../macros/emproc/README.
 files lie in several `stack*` folders, the conversion identifier leaves out repeated file names; check such a source
 against the digests in `meta/<base>.conversion.json` ([KNOWN_ISSUES.md](../../KNOWN_ISSUES.md), entry 29).
 
-New in 1.3.0, for LmProc:
+New in 1.3.1, for LmProc:
+
+- **Check your source files once.** 1.3.0 and earlier could convert a file that was cut short, for example by a copy that
+  stopped early, with status `ok` and with black, scrambled or missing planes. Run
+  `python -m lmproc.tools.check_sources <folder>` on your source folders. It changes no file. Copy each file that it calls
+  `INCOMPLETE` again from the microscope computer, and convert it once more (entry 54).
+- **A file that was cut short is refused**, with the status `REFUSED_INCOMPLETE_SOURCE` and exit code 1. A `.vsi` with an
+  `.ets` file that was cut short is called `unreadable` by `catalog` instead; `check_sources` tells you whether that is the
+  reason. A file that is marked `ends in zeros` was converted: look at its last planes, or compare the file with the original.
+- **A replaced source file is noticed**, and its series are converted again. Outputs that are no longer accepted are moved to
+  `tif/_superseded/`; an image that fails a check is in `tif/_failed/` ([docs/UPGRADING.md](../UPGRADING.md), entries 27 to 34).
+- **After exit code 1**, look in `run.log` for `FAIL`, `ERROR` and `NOT ACCEPTED AS DONE`. The tables now give
+  such a series as failed too, with rare exceptions (entry 57). One of them is a run with `--force`: if it has an `ERROR` line
+  for a series, run again without `--force`.
+
+Since 1.3.0, for LmProc:
 
 - **Continuing a folder that 1.2.0 made.** Keep its `improc_manifest.json` files and `_superseded` folders until your
-  first run with 1.3.0: they are the evidence that the finished files are unchanged. That run reads every output once.
+  first run with 1.3.1: they are the evidence that the finished files are unchanged. That run reads every output once.
   Without them, and for files of 1.0.0, the series are converted again ([docs/UPGRADING.md](../UPGRADING.md)).
 - **Several files at a time.** `--jobs N` converts N source files at once. Each job needs the memory of a whole run, and
   one file alone gains nothing. The machine is shared: start with `--jobs 2`
   ([docs/lmproc/WORKFLOW.md](../lmproc/WORKFLOW.md), "Worker processes").
 - **Large `.lif` files.** If `run.log` has a `WARNING` about the Java heap, stop the run, set `jvm_heap` in your
   configuration to the value it names, and start again (entry 45).
-- **After exit code 1**, look in `run.log` for `FAIL`, `ERROR` and `NOT ACCEPTED AS DONE`: the tables can still say `ok`
-  for a file that such a line names (entry 52). Give no source file a name that ends in `.FAILED` (entry 53).
 - **The methods paragraph** no longer names a microscope. Up to 1.2.0 it named the SpinSR, the BX53 and the Stellaris 8
   for every input: check text that you took from it, and fill in the microscope yourself (entry 47).
 

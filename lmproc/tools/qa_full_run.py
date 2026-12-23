@@ -47,7 +47,9 @@ Parameters: --config; --match, --match-base and --limit as on `python -m lmproc`
     --identical-bytes is accepted, as on every command line of the toolkit, and changes nothing here (no record is
     embedded in the tables). Requires pandas, pyyaml.
 Exit code 0 every series in the scope converted and analysed; 1 at least one is not, or the scope holds no series
-    (nothing was checked); 2 work_dir inside the code repository, a wrong command line (an invalid --match or
+    (nothing was checked), or a table of the run is not there (catalog_series.csv, scale_bars.csv or
+    reports/analysis_index.csv: the message names the step that writes it; nothing is checked or written);
+    2 work_dir inside the code repository, a wrong command line (an invalid --match or
     --match-base, a negative --limit), or a value of IMPROC_IDENTICAL_BYTES other than 1, 0 or empty.
 Credit: Reilly Perovich, https://orcid.org/0009-0002-2767-9060
 """
@@ -69,6 +71,25 @@ PLOT_RX = re.compile(r"plot \(no scale bar\)|no image panel|line plot|histograms
 
 def meta_dir(out_tif):
     return os.path.join(os.path.dirname(os.path.dirname(out_tif)), "meta")
+
+
+def steps_to_run(absent) -> str:
+    """The --steps that write the tables of the steps `absent`: from the first of them to 'analyse', because every
+    step needs the outputs of the steps before it. 'render' and 'analyse' read the converted files, and no table
+    shows here that 'convert' ran, so it is named whenever the table of 'render' is not there."""
+    order = ["catalog", "convert", "render", "analyse"]
+    first = min(order.index(s) for s in absent)
+    return ",".join(order[min(first, 1) if first == 2 else first:])
+
+
+def read_png_table(path: str, columns: list) -> pd.DataFrame:
+    """scale_bars.csv or scale_bar_missing.csv. A run without one PNG of the kind writes the table without a column
+    name (or it is not there, or blank): then a table without a row that has `columns`."""
+    try:
+        t = pd.read_csv(path)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        return pd.DataFrame(columns=columns)
+    return t if "png" in t.columns else pd.DataFrame(columns=columns)
 
 
 def main(argv=None):
@@ -103,7 +124,27 @@ def main(argv=None):
         return 2
     from lmproc.report import read_catalog_csv           # text columns stay text (all-digit names), as in the run
     rd = os.path.join(wd, "reports")
-    S = read_catalog_csv(os.path.join(wd, "catalog_series.csv"))
+    # the tables of the steps that must have run; without one of them nothing can be checked (exit code 1)
+    needed = (("catalog", os.path.join(wd, "catalog_series.csv")), ("render", os.path.join(wd, "scale_bars.csv")),
+              ("analyse", os.path.join(rd, "analysis_index.csv")))
+    absent = [(step, p) for step, p in needed if not os.path.isfile(p)]
+    if absent:
+        print("qa_full_run: NOT VERIFIED: " + "; ".join(
+            f"{p} is not there (written by the step '{step}')" for step, p in absent)
+            + f". Run `python -m lmproc --config {a.config} --steps {steps_to_run(step for step, _ in absent)}` "
+            "first ('convert' leaves out the series that are already converted); nothing was checked and no table was "
+            "written",
+            file=sys.stderr)
+        return 1
+    try:
+        S = read_catalog_csv(os.path.join(wd, "catalog_series.csv"))
+        if S.empty or "action" not in S.columns:         # written without a row: it has no column either
+            raise pd.errors.EmptyDataError
+    except pd.errors.EmptyDataError:                     # a catalogue without any image series
+        print(f"qa_full_run: NOT VERIFIED: {os.path.join(wd, 'catalog_series.csv')} holds no series (the catalogue "
+              "found no image that could be read; see catalog_files.csv, column reason); nothing was checked",
+              file=sys.stderr)
+        return 1
     T_all = S[S.action == "convert"]
     T = select_todo(T_all, a.match, a.match_base)
     if a.limit:                                          # --limit 0 (or none) = no limit, as in the run
@@ -117,9 +158,8 @@ def main(argv=None):
         in_scope = set(T.out_base.astype(str))
         AI = AI[AI.series.isin(in_scope)]
         ASk = ASk[ASk.series.isin(in_scope)] if len(ASk) else ASk
-    SB = pd.read_csv(os.path.join(wd, "scale_bars.csv"))
-    SBM_p = os.path.join(wd, "scale_bar_missing.csv")
-    SBM = pd.read_csv(SBM_p) if os.path.exists(SBM_p) and os.path.getsize(SBM_p) > 2 else pd.DataFrame(columns=["png", "reason"])
+    SB = read_png_table(os.path.join(wd, "scale_bars.csv"), ["png"])
+    SBM = read_png_table(os.path.join(wd, "scale_bar_missing.csv"), ["png", "reason"])
 
     # ---- FLIM fit summary ----------------------------------------------------
     rows = []
