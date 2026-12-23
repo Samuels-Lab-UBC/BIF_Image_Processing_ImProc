@@ -5,10 +5,157 @@ earlier version, each with what you see and what to do. Additions that leave an 
 tools, new optional settings) are in [CHANGELOG.md](../CHANGELOG.md) only. What is still open is in
 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
 
-- From 1.2.0: read [From 1.2.0 to 1.3.0](#from-120-to-130) (entries 17 to 26).
-- From 1.1.0: read both parts, [From 1.1.0 to 1.2.0](#from-110-to-120) (entries 1 to 16) first.
+- From 1.3.0: read [From 1.3.0 to 1.3.1](#from-130-to-131) (entries 27 to 33).
+- From 1.2.0: read [From 1.2.0 to 1.3.0](#from-120-to-130) (entries 17 to 26) first.
+- From 1.1.0: read all parts, [From 1.1.0 to 1.2.0](#from-110-to-120) (entries 1 to 16) first.
 
 The numbers of the entries never change.
+
+# From 1.3.0 to 1.3.1
+
+Five changes in LmProc `convert` and two messages. No setting was removed or renamed, and the one new setting,
+`convert.on_incomplete_source`, has the default `refuse`, so a configuration file of 1.3.0 is accepted as it is. The
+environment files and the lock files are those of 1.3.0.
+
+| # | Arm | Change | Exit code | Output names | Result |
+|---|---|---|---|---|---|
+| 27 | LmProc | [An incomplete source file is refused](#27-an-incomplete-source-file-is-refused) | 0 → 1 for such a file | an output made from it is moved to `_superseded/` | no output instead of one with wrong planes |
+| 28 | LmProc | [A replaced source file is converted again](#28-a-replaced-source-file-is-converted-again) | | the earlier output is moved to `_superseded/` | the images of the present file |
+| 29 | LmProc | [Files that failed a check are in `tif/_failed/`](#29-files-that-failed-a-check-are-in-tif_failed) | | `tif/_failed/<base>.ome.tif` instead of `tif/<base>.FAILED.ome.tif` | |
+| 30 | LmProc | [An output that is not accepted is moved before it is converted again](#30-an-output-that-is-not-accepted-is-moved-before-it-is-converted-again) | | the output is in `_superseded/` earlier | failed in the tables, where they said `ok`, when the new conversion fails |
+| 31 | LmProc | [Nothing to read: a message in place of a traceback](#31-nothing-to-read-a-message-in-place-of-a-traceback) | 1 as before | | |
+| 32 | LmProc | [A compressed `.lsm` with an unfilled block is refused](#32-a-compressed-lsm-with-an-unfilled-block-is-refused) | 0 → 1 for such a file | an output made from it is moved to `_superseded/` | no output instead of one with wrong planes |
+| 33 | all | [The version, and the identifiers made from it](#33-the-version-and-the-identifiers-made-from-it) | | | other file SHA-256, same planes |
+
+### 27. An incomplete source file is refused
+
+**What changed.** Before a `.lif`, `.lsm`, `.czi`, `.nd2` or `.vsi` is opened, `convert` compares the positions and lengths
+that the file itself holds with its size. 1.3.0 and earlier converted a file that was cut short with status `ok`, and planes
+could be black, scrambled or missing (known issue 54).
+
+**What you see.**
+- For such a file one line `ERROR <path>: the source file is incomplete: ...`, no output for any of its series, a
+  `conversion.json` with the status `REFUSED_INCOMPLETE_SOURCE`, and exit code 1.
+- On a re-run of a folder that 1.3.0 or earlier wrote: `SET ASIDE` for each output that was made from the same incomplete
+  file. The OME-TIFF is moved to `tif/_superseded/`; its PNG and analysis files stay where they are. `python -m improc
+  verify` then reports that OME-TIFF as MISSING, with the place where it is now, until the series is converted from a
+  complete file.
+- For a file whose data end with 4096 or more zero bytes, a `WARNING` and a last line `convert: LOOK AT ...`, and `ends
+  in zeros` in the column `source_check`. It is converted as before, with status `ok` and exit code 0: the zeros can be
+  black pixels or the unfilled end of a copy that stopped. Look at the last planes of these series. The same, with `not
+  closed`, for an `.nd2` that the recording program did not finish.
+- `source_check` in every new `conversion.json`; the new table `source_checks.csv` in `work_dir`; the columns
+  `source_check`, `source_check_note` and `second_decoder_reason` in `conversion_log.csv`; a count in `summary.json`;
+  and a `WARNING` line where a second decoder exists but could not read the image.
+
+**What to do.** Copy the file again from where it was first saved, compare the two with a checksum, and run again. To look through
+sources that you converted earlier, use `python -m lmproc.tools.check_sources <folder>`, which converts nothing, or run
+`convert` once more: every source file that is still there is checked, also where the series are already done. If no complete copy exists,
+`convert.on_incomplete_source: convert` converts what is there. Do not use the planes at the end of such a file without
+looking at them.
+
+### 28. A replaced source file is converted again
+
+**What changed.** A re-run compares the source files of a finished series with the SHA-256 in its record. 1.3.0 and earlier
+compared only the output (known issue 55).
+
+**What you see.** `NOT ACCEPTED AS DONE ...: the source file is not the file that was converted`, then a new conversion. A
+source file that has a new time of change and the same content is read once and stays done. An archive that was not
+touched is not read.
+
+**What to do.** Nothing. `--force` is still needed for a file that was replaced by one of the same size and the same time
+of change. `--force` now reads every selected source file again for its SHA-256, which takes time for large files; up to
+1.3.0 it used the SHA-256 of an earlier run when path, size and time were the same.
+
+### 29. Files that failed a check are in `tif/_failed/`
+
+**What changed.** The OME-TIFF of a series that failed a check keeps its name and is put into the folder `tif/_failed/`.
+Up to 1.3.0 it was `tif/<base>.FAILED.ome.tif`, which is also the name of the output of a source file called
+`<base>.FAILED` (known issue 53).
+
+**What you see.** No new file ends in `.FAILED.ome.tif`. One that an earlier version wrote stays until its series is converted
+again; it is then moved to `tif/_superseded/`. `python -m improc verify` does not report it as missing, also when the
+series fails again. The `verify` of 1.3.0 does: use the version that converted the folder last.
+
+**What to do.** A script that looks for `*.FAILED.ome.tif` has to look in `tif/_failed/`. A script that takes every
+`*.ome.tif` below `tif/`, with its subfolders, has to leave out `_failed/`, as it leaves out `_superseded/`.
+
+### 30. An output that is not accepted is moved before it is converted again
+
+**What changed.** When a re-run does not take a series with status `ok` as done (the output or the source file is not
+the file of the record, or the record holds no SHA-256), the OME-TIFF and its record are moved to `_superseded/` before
+the new conversion begins, and a record with the new status `FAILED_NOT_CONVERTED` takes the place of the record. A
+conversion that passes writes the usual record. An output whose record holds no SHA-256 (1.2.0 or earlier) is moved only
+when its source file can be opened: a folder whose source files are not there keeps its files and records, and the
+exit code is 1. Up to 1.3.0 the file and its record stayed until the new file was
+written, so a new conversion that failed left the series as `ok` in every table (known issue 52).
+
+**What you see.** Nothing new when the new conversion passes, except that the line `NOT ACCEPTED AS DONE` gives the path
+that the file was moved to. When it fails, or the run is stopped: no file under the name in `tif/`, the status
+`FAILED_NOT_CONVERTED` in `conversion_log.csv` and in `meta/<base>.conversion.json` (with `reason`, `output_moved_to`
+and, after a failure, `error`), the series counted as failed in `summary.json`, no new PNG and no analysis for it,
+and exit code 1 as before.
+
+On Windows a file that another program holds open cannot be moved. It then stays under its name, `run.log` says that it
+could not be moved, the new conversion fails with exit code 1, and the tables do not give the series as `ok`.
+
+**What to do.** Make the source readable, close the program that holds the output open, or give more Java heap, and run
+again. The file as it was is at the path under `output_moved_to`; nothing is deleted. A script that reads the column
+`status` has to count the new value as failed.
+
+**`python -m improc verify`.** While a series has the status `FAILED_NOT_CONVERTED`, `verify` on the output folder
+gives the line `MISSING  data  .../tif/<base>.ome.tif`, `DIFFERENCES FOUND` and exit code 1: the manifest of the
+earlier run lists the file, and it is no longer under its name. The line ends with the path in `_superseded/` that the
+file was moved to. It does not give the cause; the record and `conversion_log.csv` do. After a run that converts the
+series, `verify` finds no difference and the exit code is 0.
+
+### 31. Nothing to read: a message in place of a traceback
+
+**What changed.** `catalog` on sources without one readable file, and `python -m lmproc.tools.qa_full_run` on a
+`work_dir` without `catalog_series.csv`, `scale_bars.csv` or `reports/analysis_index.csv`, ended in a Python traceback
+(known issue 46 for `catalog`). Both now end with one line that gives the cause.
+
+**What you see.** `catalog FAILED: no image series was found ...` in `run.log`, and `catalog_no_series` under `failed` in
+the last lines. The other steps that were asked for are not run (`NOT VERIFIED: the catalogue has no image series`).
+`qa_full_run: NOT VERIFIED: ...` with the table that is missing and the step that writes it. The
+exit code is 1 in both cases, as it was. `qa_full_run` writes none of its tables then.
+
+**What to do.** For `catalog`, read the column `reason` of `catalog_files.csv` and check `sources` in the
+configuration. For `qa_full_run`, run the step that is named. A script that looked for `Traceback` or
+`FATAL: run stopped by an exception` in these two cases has to look for the new lines.
+
+### 32. A compressed `.lsm` with an unfilled block is refused
+
+**What changed.** For a `.lsm` with compressed pixel data (LZW or Deflate) the check of entry 27 looked only for the
+first byte of each block of pixel data, because the file gives the length of a compressed block only for the first
+plane. It now reads the first 16 bytes of each block, and counts the last block up to the end of the file. A `.lsm`
+without compression is checked as before.
+
+**What you see.**
+- A file in which a block of pixel data begins with 16 zero bytes is refused as in entry 27: `ERROR <path>: the source
+  file is incomplete: the compressed pixel data of image ... begin with 16 zero bytes ...`, the status
+  `REFUSED_INCOMPLETE_SOURCE` for its series, and exit code 1. Before, it was converted with status `ok`, and the
+  planes of that block could be black or scrambled.
+- A file whose last block ends with 4096 or more zero bytes is marked `ends in zeros`, with the `WARNING` and the line
+  `convert: LOOK AT ...` of entry 27. It is converted as before, with status `ok` and exit code 0.
+- In `source_checks.csv` and under `source_check` in the records, the reason of a complete compressed `.lsm` reads
+  `the last pixel data begin at byte ...` in place of `... end at byte ...`.
+- The OME-TIFF of a complete file is the same as before.
+
+**What to do.** As in entry 27. A compressed `.lsm` that is cut inside its last block is still converted with status
+`ok` and without a warning (known issue 54): only a checksum of the original file finds it.
+
+### 33. The version, and the identifiers made from it
+
+**What changed.** The version in every record is 1.3.1. As in entry 17, the `conversion_id` of a conversion (LmProc and
+SEmProc) and the OME `UUID` of an LmProc file are computed from it, so both differ from those of 1.3.0.
+
+**What you see.** An OME-TIFF, PNG or PDF that 1.3.1 writes never has the same SHA-256 as the one that 1.3.0 wrote from the
+same source, also with `--identical-bytes`. The planes are the same. A re-run with 1.3.1 takes an output of 1.3.0 as
+done by the SHA-256 in its record, as before, unless one of the entries 27 to 32 applies.
+
+**What to do.** Compare the planes, not the files: `plane_sha256` in the `<name>.conversion.json` of both versions holds
+one SHA-256 per plane.
 
 # From 1.2.0 to 1.3.0
 
@@ -82,7 +229,7 @@ run in another place and are not accepted, so series that those versions convert
 - For each series that is not accepted, a line `NOT ACCEPTED AS DONE` with the reason; the series is converted again and
   the present file and its side files are moved to `_superseded/`, which needs the disk space of both.
 - If the new conversion fails, the present file stays in its place. `run.log` names it and the exit code is 1, but the
-  tables still give the series as `ok` (known issue 52).
+  tables still give the series as `ok` (known issue 52; changed in 1.3.1, entry 30).
 - A folder can hold files of both versions; the record in each file names its version.
 
 **What to do.** Keep `improc_manifest.json` and the `_superseded/` folder of `output_root` until the first re-run with

@@ -29,11 +29,13 @@ Re-running is safe and resumes: a series whose verified OME-TIFF exists unchange
 (same size and same SHA-256 as recorded in its conversion.json; the file is read
 once for this) is skipped unless --force. An output that differs from its record
 is named in the log ("NOT ACCEPTED AS DONE") and converted again; the present
-file is moved to _superseded/. A record written by 1.2.0 or earlier holds no
+file is moved to _superseded/ and its record is replaced at once by one with
+status FAILED_NOT_CONVERTED (since 1.3.1), so that the tables say "failed" until
+the new conversion is verified. A record written by 1.2.0 or earlier holds no
 SHA-256: its series is taken as done only when the run manifest of the run that
 converted it lists the record and the size and SHA-256 that the file has now
 ("ACCEPTED AS DONE"; the SHA-256 is then written into the record), otherwise it
-is converted again. 'analyse'
+is converted again (its output stays when the source file cannot be opened). 'analyse'
 skips a series whose <base>__analysis.json records status ok for the same
 OME-TIFF (bytes + plane SHA-256 digest) unless --force.
 Everything printed is also appended to <work_dir>/run.log.
@@ -51,7 +53,8 @@ too: a misspelling would otherwise leave the default in force without notice.
 Exit code: 0 = every requested step ran and no item failed; 1 = at least one item failed (a series in convert,
 render, analyse or combine; a member of a display group that cannot be rendered on the group's range (since
 1.2.0); an unreadable vendor file or source folder in catalog; a failed series counted by
-report), nothing was selected or there is no series to convert, the run stopped with an exception (counts per
+report), nothing was selected or there is no series to convert (also a catalog step that finds no image series
+at all, since 1.3.1 with a message and no traceback), the run stopped with an exception (counts per
 step in run.log and the step tables), a run manifest (improc_manifest.json) could not be written (since 1.2.0), or
 the catalogue would give a series an output path longer than 250 characters (since 1.2.0 with a message that says
 by how many characters to shorten output_root, and no traceback);
@@ -337,6 +340,7 @@ class ConfigError(ValueError):
 # values of convert.on_pixel_size_mismatch (lmproc.verify.PIXEL_SIZE_POLICIES; repeated here so that the check of
 # a configuration needs no Java and no import of the conversion code; a test keeps the two equal)
 PIXEL_SIZE_POLICIES = ("refuse", "ome", "vendor")
+INCOMPLETE_SOURCE_POLICIES = ("refuse", "convert")                # values of convert.on_incomplete_source (lmproc/jobs.py)
 STEPS = ("catalog", "convert", "render", "analyse", "report")     # 'analyze' is accepted as 'analyse'
 
 
@@ -425,6 +429,11 @@ def check_config(cfg: dict, repo: str, where: str = "configuration") -> dict:
     if policy not in PIXEL_SIZE_POLICIES:
         problems.append(f"'convert.on_pixel_size_mismatch' is {policy!r}; valid values: "
                         + ", ".join(PIXEL_SIZE_POLICIES))
+    policy = (cfg.get("convert") or {}).get("on_incomplete_source", "refuse") \
+        if isinstance(cfg.get("convert") or {}, dict) else None
+    if policy not in INCOMPLETE_SOURCE_POLICIES:
+        problems.append(f"'convert.on_incomplete_source' is {policy!r}; valid values: "
+                        + ", ".join(INCOMPLETE_SOURCE_POLICIES))
     outs = [("work_dir", cfg.get("work_dir")), ("output_root", cfg.get("output_root")),
             ("config_dir", cfg.get("config_dir")),
             ("analysis.output_root", (cfg.get("analysis") or {}).get("output_root"))]
@@ -559,7 +568,8 @@ def select_todo(todo: pd.DataFrame, match: str | None, match_base: str | None) -
 def run_steps(a, cfg, wd, steps, versions, log):
     """The steps (split out of main() so a crash is logged to run.log).
     Returns {step: number of items that failed in it}: catalog (unreadable vendor files + unreadable source
-    folders), convert, render, analyse, combine (series), report (failed series in the report's summary), and
+    folders), catalog_no_series = 1 when the catalogue holds no image series at all, convert, render, analyse,
+    combine (series), report (failed series in the report's summary), and
     nothing_selected = 1 when a series step was requested but no series is selected or none is to convert."""
     failed = {}
 
@@ -567,17 +577,28 @@ def run_steps(a, cfg, wd, steps, versions, log):
         from .catalog import build_catalog
         res = build_catalog(cfg, log=log)
         s = res["series"]
-        log(f"catalog: {len(res['files'])} files; {int((s.action == 'convert').sum())} series to convert;",
-            res["files"].file_class.value_counts().to_dict())
-        log("catalog series classes:", s.series_class.value_counts().to_dict() if len(s) else {},
-            "actions:", s.action.value_counts().to_dict() if len(s) else {})
+        n_series = len(s)                         # a catalogue without one series has no columns either
+        n_files = len(res["files"])
+        log(f"catalog: {n_files} files; {int((s.action == 'convert').sum()) if n_series else 0} series to convert;",
+            res["files"].file_class.value_counts().to_dict() if n_files else {})
+        log("catalog series classes:", s.series_class.value_counts().to_dict() if n_series else {},
+            "actions:", s.action.value_counts().to_dict() if n_series else {})
         n_unr, n_den = int(res.get("n_unreadable", 0)), len(res.get("denied") or [])
         if n_unr or n_den:
             log(f"catalog FAILED: {n_unr} vendor file(s) could not be read (catalog_files.csv, file_class "
                 f"unreadable) and {n_den} source folder(s) could not be read (access_denied.csv)")
         failed["catalog"] = n_unr + n_den
-        unconfirmed = pd.read_csv(os.path.join(cfg["config_dir"], "sessions.csv"), dtype=str).fillna("")
-        n_unc = int((unconfirmed.organism_confirmed == "").sum())
+        if not n_series:
+            log("catalog FAILED: no image series was found in the sources, so there is nothing to convert. "
+                + (f"None of the {n_files} file(s) found could be read as an image: see the columns file_class "
+                   f"and reason of {os.path.join(wd, 'catalog_files.csv')}." if n_files else
+                   "No file was found: check 'sources' (and the exclude settings) in the configuration."))
+            failed["catalog_no_series"] = 1
+        sessions_csv = os.path.join(cfg["config_dir"], "sessions.csv")
+        n_unc = 0                                 # a catalogue without series may not have written the table
+        if n_series or os.path.isfile(sessions_csv):
+            unconfirmed = pd.read_csv(sessions_csv, dtype=str).fillna("")
+            n_unc = int((unconfirmed.organism_confirmed == "").sum())
         if n_unc:
             log(f"TODO: {n_unc} session rows lack organism_confirmed in {cfg['config_dir']}/sessions.csv "
                 "(proposals used; marked TODO in reports)")
@@ -587,15 +608,19 @@ def run_steps(a, cfg, wd, steps, versions, log):
         series = read_catalog_csv(os.path.join(wd, "catalog_series.csv"))
     except pd.errors.EmptyDataError:              # a catalogue without any image series
         series = pd.DataFrame(columns=["action", "path", "out_base"])
+    if "action" not in series.columns:            # no series: the table has no row and not every column
+        series = pd.DataFrame(columns=["action", "path", "out_base"])
     todo = series[series.action == "convert"]
     n_convertible = len(todo)
     todo = select_todo(todo, a.match, getattr(a, "match_base", None))
     if a.limit:                                   # --limit 0 (or none) = no limit
         todo = todo.head(a.limit)
-    series_steps = [x for x in steps if x in ("convert", "render", "analyse")]
+    # `report` can say something without a series to convert, but nothing about a catalogue without any series
+    series_steps = [x for x in steps if x in ("convert", "render", "analyse") + (("report",) if series.empty else ())]
     if series_steps and todo.empty:
         # 'nothing to do' is not a success: nothing was verified
-        log("NOT VERIFIED: " + ("the catalogue has no series to convert" if not n_convertible else
+        log("NOT VERIFIED: " + ("the catalogue has no image series" if series.empty else
+                                "the catalogue has no series to convert" if not n_convertible else
                                 f"--match/--match-base/--limit selected none of the {n_convertible} series to "
                                 "convert") + f"; step(s) {', '.join(series_steps)} not run")
         failed["nothing_selected"] = 1
@@ -608,6 +633,7 @@ def run_steps(a, cfg, wd, steps, versions, log):
 
     if "convert" in steps:
         from . import jobs as _jobs
+        from .complete import TO_LOOK_AT
         from .convert import second_decode_counts
         from .jobs import convert_file, run_jobs
         hpath = os.path.join(wd, "source_hashes.csv")
@@ -618,7 +644,8 @@ def run_steps(a, cfg, wd, steps, versions, log):
         t0 = time.time()
         files = [(path, g.to_dict("records")) for path, g in todo.groupby("path", sort=False)]
         counts = dict(ok=0, fail=0, skip=0, retried=0)
-        hash_rows = set(hcache)                   # the rows that source_hashes.csv holds
+        checked = []                              # what lmproc/complete.py found, one row per source file
+        hash_rows = dict(hcache)                  # what source_hashes.csv holds: its last row for a file counts
 
         def apply(i, event, tag=""):
             """The effect of one event of source file i (lmproc/jobs.py); only this process writes shared files."""
@@ -627,12 +654,14 @@ def run_steps(a, cfg, wd, steps, versions, log):
                 log(tag + event[2], **({"at": event[1]} if tag else {}))
             elif kind == "second":
                 second.append(event[1])
+            elif kind == "source":
+                checked.append(event[1])
             elif kind == "hash":
                 row = event[1]
                 k = (row["path"], row["bytes"], row["mtime"])
-                if k in hash_rows:
+                if hash_rows.get(k) == row["sha256"]:
                     return                        # two workers hashed the same file: one row, as with one job
-                hash_rows.add(k)
+                hash_rows[k] = row["sha256"]
                 hcache[k] = row["sha256"]
                 pd.DataFrame([row]).to_csv(hpath, mode="a", header=not os.path.exists(hpath), index=False)
             elif kind in ("ok", "retried"):
@@ -670,6 +699,13 @@ def run_steps(a, cfg, wd, steps, versions, log):
         log(f"convert: ok {n_ok}{after_retry}, failed {n_fail}, already done {n_skip}, {time.time() - t0:.0f}s")
         # "ok" and "already done" include series with no independent second decode; they are counted here
         log(f"convert: second decode of the {len(second)} series ok or already done: {second_decode_counts(second)}")
+        write_source_checks(os.path.join(wd, "source_checks.csv"), checked)
+        for outcome in TO_LOOK_AT:                # said last, because the status of these series is "ok"
+            look = [x for x in checked if x["outcome"] == outcome]
+            if look:
+                log(f"convert: LOOK AT {sum(x['series'] for x in look)} series of {len(look)} source file(s) with the check "
+                    f"'{outcome}': the last planes can be missing although the status is ok (source_checks.csv; column "
+                    "source_check of conversion_log.csv)")
         failed["convert"] = n_fail
 
     if "render" in steps:
@@ -748,10 +784,22 @@ def run_steps(a, cfg, wd, steps, versions, log):
         from .report import build_reports
         s = build_reports(cfg, versions, log=log)
         log("summary:", json.dumps({k: s[k] for k in ("series_converted_ok", "second_decode_of_series_converted_ok",
+                                                      "source_check_of_series_converted_ok",
                                                       "series_failed", "series_not_run", "ome_tiff_GB", "png_files")
                                     if k in s}))
         failed["report"] = int(s.get("series_failed") or 0)    # the report itself counts failed series
     return failed
+
+
+def write_source_checks(path: str, rows: list) -> None:
+    """<work_dir>/source_checks.csv: one row per source file, sorted by path. Rows of files that this run did not look
+    at (--match, --limit) stay; an earlier table is in _superseded/ (archive_previous_tables)."""
+    cols = ["path", "series", "outcome", "reason", "missing_bytes", "zero_bytes_at_end", "warning"]
+    new = pd.DataFrame(rows, columns=cols)
+    if os.path.exists(path) and os.path.getsize(path) > 2:
+        old = pd.read_csv(path, dtype=str, keep_default_na=False)
+        new = pd.concat([old[~old.path.isin(new.path)], new], ignore_index=True)
+    new.sort_values("path", kind="stable").to_csv(path, index=False)
 
 
 def run_analyse(a, cfg, wd, series, todo, versions, log):
@@ -780,7 +828,7 @@ def run_analyse(a, cfg, wd, series, todo, versions, log):
         try:
             with open(rp, encoding="utf8") as fh:
                 cst = json.load(fh).get("status")
-            if cst != "ok":       # checked BEFORE the file test: a failed conversion is renamed *.FAILED.ome.tif
+            if cst != "ok":       # checked BEFORE the file test: a failed conversion is in tif/_failed/
                 skipped.append(dict(series=base, kind="all", channel="",
                                     reason=f"conversion not verified (status {cst})"))
                 done.add(base)
