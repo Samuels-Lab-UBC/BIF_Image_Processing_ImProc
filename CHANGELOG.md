@@ -11,31 +11,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `KNOWN_ISSUES.md`, entries 54 and 55, both found after the release of 1.3.0: a source file that was cut short can be
   converted with status `ok` and wrong planes, and a re-run does not notice that a source file was replaced. Neither
   was new in 1.3.0. Both are fixed in this version, entry 54 in part (see below).
-- **LmProc `convert` checks that a source file is complete before it is converted** (known issue 54; UPGRADING, entry
-  27). New module `lmproc/complete.py`: it reads the positions and lengths that a `.lif`, `.lsm`, `.czi`, `.nd2` or the
-  `.ets` files of a `.vsi` hold about themselves, a few small parts of the file, without Java. A file that is shorter
-  than they say is refused: no series of it is converted, each is recorded with the status `REFUSED_INCOMPLETE_SOURCE`
-  and counted as failed, and the exit code is 1. An output that an earlier run made from the same incomplete file is
-  moved to `_superseded/`. A structure that the module does not know is never refused. New setting
-  `convert.on_incomplete_source` (`refuse`, the default, or `convert`). Every record holds `source_check`. Tried on 103
-  damaged copies of nine public files. Of the 27 that 1.3.0 converted with status `ok` and wrong planes, 19 are refused:
-  all 17 that were cut short, and 2 of full size with an unfilled end. The other 8 (6 `.lif`, 2 `.lsm`, of full size
-  with an unfilled end) are still converted with status `ok`, because a complete file can end in black pixels too. They
-  are marked `ends in zeros` in `conversion_log.csv`, in `source_checks.csv` (new, one row per source file), in
-  `summary.json`, in the methods text and in the last lines of `convert`. 7 copies that 1.3.0 converted with the right
-  planes are refused too, because other data are missing in them. Bytes behind the last data that a file names are no
-  reason to refuse it. On 1,314 complete public files (`.lif` 499, `.czi` 398, `.nd2` 318, `.lsm` 99) the check refused
-  none. 12 of these `.lif` have zeros up to a multiple of 4096 bytes behind their last block. 48 of the `.lif` and 3 of
-  the `.lsm` are marked `ends in zeros`. In 17 of these `.lif` the zeros begin where a row of the last plane or the last
-  time point begins, as after a recording that was stopped; in the others nothing points to that. Five more public files
-  are not whole. Four are refused: two `.lif` that are cut short (5 of 47 and 18 of 71 images are whole), and two `.czi`
-  of 11.5 GB each, in which 2,151 of 16,400 and 173 of 14,555 blocks of pixel data stand behind the end of the file. An
-  `.nd2` that the recording program never finished is converted and marked `not closed`, and all its 141 planes are
-  right.
+- **LmProc `convert` checks that a source file is complete before it is converted** (known issue 54; UPGRADING, entry 27).
+  New module `lmproc/complete.py`: it reads the positions and lengths that a `.lif`, `.lsm`, `.czi`, `.nd2` or the `.ets`
+  files of a `.vsi` hold about themselves, a few small parts of the file, without Java. A file that is shorter than they
+  say is refused: no series of it is converted, each is recorded with the status `REFUSED_INCOMPLETE_SOURCE` and counted
+  as failed, and the exit code is 1. An output that an earlier run made from the same incomplete file is moved to
+  `_superseded/`. A file that was cut short so that Bio-Formats cannot open it never gets to `convert`: `catalog` lists it
+  as `unreadable` with exit code 1, as in 1.3.0, and only `check_sources` (below) says that it is incomplete. This is what
+  to expect of a `.vsi` with an `.ets` file that was cut short. A structure that the module does not know is never
+  refused. New setting `convert.on_incomplete_source` (`refuse`, the default, or `convert`). Every record holds
+  `source_check`. Tried on 103 damaged copies of nine public files. Of the 27 that 1.3.0 converted with status `ok` and
+  wrong planes, 19 are refused: all 17 that were cut short, and 2 of full size with an unfilled end. The other 8 (6
+  `.lif`, 2 `.lsm`, of full size with an unfilled end) are still converted with status `ok`, because a complete file can
+  end in black pixels too. They are marked `ends in zeros` in `conversion_log.csv`, in `source_checks.csv` (new, one row
+  per source file), in `summary.json`, in the methods text and in the last lines of `convert`. 7 copies that 1.3.0
+  converted with the right planes are refused too, because other data are missing in them. Bytes behind the last data that
+  a file names are no reason to refuse it. On 1,314 complete public files (`.lif` 499, `.czi` 398, `.nd2` 318, `.lsm` 99)
+  the check refused none. 12 of these `.lif` have zeros up to a multiple of 4096 bytes behind their last block. 48 of the
+  `.lif` and 3 of the `.lsm` are marked `ends in zeros`. In 17 of these `.lif` the zeros begin where a row of the last
+  plane or the last time point begins, as after a recording that was stopped; in the others nothing points to that. Five
+  more public files are not whole. Four are refused: two `.lif` that are cut short (5 of 47 and 18 of 71 images are
+  whole), and two `.czi` of 11.5 GB each, in which 2,151 of 16,400 and 173 of 14,555 blocks of pixel data stand behind the
+  end of the file. An `.nd2` that the recording program never finished is converted and marked `not closed`, and all its
+  141 planes are right.
 - **`python -m lmproc.tools.check_sources <folder>`**: the same check for whole folders, without converting and without
   Java. It names the files that are incomplete and gives the numbers per format (`--counts`: the numbers only). `--out`
   writes a table; its name must end in `.csv`, so that it can never be that of a source file.
-- `KNOWN_ISSUES.md`, entry 56: smaller points found by the last review of this version.
+- `KNOWN_ISSUES.md`, entry 56: eight smaller points found by the last review of this version. All are fixed in it
+  (see "Fixed"); the entry is under "Closed in this release" and names the one case that stays.
 - `conversion_log.csv` has three more columns, `second_decoder_reason`, `source_check` and `source_check_note`, and `run.log`
   has a `WARNING` line where the second decoder began to read an image and could not.
 - `KNOWN_ISSUES.md`, entry 54, names two more limits of the check of source files: a `.lsm` with compressed pixel
@@ -90,7 +93,40 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `reports/analysis_index.csv`) and the step that writes it, and the exit code is 1. It writes no table then. Up to
   1.3.0 a run without the step `analyse` ended in a traceback with `FileNotFoundError`. A catalogue without series
   is reported in the same way.
-- `README.md` gave 600 unit tests for LmProc; version 1.3.0 has 601.
+- **Eight smaller faults found by the last review of this version** (known issue 56; UPGRADING, entry 34). None was
+  seen in use, and none wrote wrong pixels into a file. Tested on files built by the tests only.
+  - LmProc `convert`: when the catalogue gives an output name to another source file or series than the one of the
+    record, and that record has status `ok`, the output and its record are moved to `_superseded/` and a record with
+    status `FAILED_NOT_CONVERTED` is written before the new conversion, as for a changed output. Before, a new
+    conversion that failed left the record of the earlier series, and the tables gave the new series as `ok`. The
+    reason in `run.log` now reads `the record belongs to a different source or series: it is the conversion of
+    series N of <file>`.
+  - LmProc `convert`: the comparison of the source files with the record goes on after a recorded file that is not
+    there. A `.vsi` of which one `.ets` file is gone and another was replaced is converted again; before, it was
+    taken as done.
+  - LmProc, check of source files: the pixel files of a `.vsi` are taken from every folder below `_<stem>_`, with the
+    extension in small or capital letters. Before, a file called `frame_t.ETS` (where the file system tells capitals
+    apart) or one in a deeper folder was not looked at, and a `.vsi` with such a file cut short was given as complete.
+    Folders that are links are looked into, and names that begin with a dot are left out. A `.vsi` of which one `.ets`
+    file cannot be read is still `incomplete` when another one was cut short; one with a folder that cannot be listed is
+    `not checked`, no longer `complete`. `convert` refuses such a `.vsi` only when `catalog` could open it.
+  - LmProc `convert`: when the catalogue gives an output name to a source file that is incomplete, the output of the
+    earlier source file is moved to `_superseded/` and the record has the status `REFUSED_INCOMPLETE_SOURCE`. Before,
+    the earlier record stayed, and the tables gave the incomplete file as `ok`.
+  - LmProc `convert`: the failed file that 1.3.0 or earlier left of a series `x`, `tif/x.FAILED.ome.tif`, is moved to
+    `_superseded/` only when the catalogue gives that name to no series. With `--jobs` above 1, the new output of a
+    source called `x.FAILED` could be moved away between its writing and the writing of its record.
+  - `python -m improc verify`: the failed file of a source called `x.FAILED` (`tif/_failed/x.FAILED.ome.tif`) is no
+    longer reported as MISSING after a later run converted it, when there is also a source called `x.FAILED.FAILED`.
+  - `python -m lmproc.tools.qa_full_run`: a `scale_bars.csv` or `scale_bar_missing.csv` without content (every series
+    refused) is read as a table without rows, and a `catalog_series.csv` with only its header is reported as a
+    catalogue without series (`qa_full_run: NOT VERIFIED: ...`, exit code 1); both ended in a traceback. The message
+    about a missing table names every step from the first one whose table is missing to `analyse`, so `convert` is no
+    longer left out.
+- `KNOWN_ISSUES.md`, entry 57: small points of the check of source files, of `catalog` and of the records that stay open.
+- `docs/lmproc/WORKFLOW.md` said that `missing_pixel_data.csv` lists unreadable files. It lists the files of the class
+  `header_only`; unreadable files are in `catalog_files.csv`.
+- `README.md` gave 600 unit tests for LmProc; version 1.3.0 has 601, this version 675.
 
 ## 1.3.0 - 2026-12-22
 

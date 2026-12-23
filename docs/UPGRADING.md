@@ -13,7 +13,7 @@ The numbers of the entries never change.
 
 # From 1.3.0 to 1.3.1
 
-Five changes in LmProc `convert` and two messages. No setting was removed or renamed, and the one new setting,
+Five changes in LmProc `convert`, two messages, and smaller corrections of the checks (entry 34). No setting was removed or renamed, and the one new setting,
 `convert.on_incomplete_source`, has the default `refuse`, so a configuration file of 1.3.0 is accepted as it is. The
 environment files and the lock files are those of 1.3.0.
 
@@ -26,6 +26,7 @@ environment files and the lock files are those of 1.3.0.
 | 31 | LmProc | [Nothing to read: a message in place of a traceback](#31-nothing-to-read-a-message-in-place-of-a-traceback) | 1 as before | | |
 | 32 | LmProc | [A compressed `.lsm` with an unfilled block is refused](#32-a-compressed-lsm-with-an-unfilled-block-is-refused) | 0 → 1 for such a file | an output made from it is moved to `_superseded/` | no output instead of one with wrong planes |
 | 33 | all | [The version, and the identifiers made from it](#33-the-version-and-the-identifiers-made-from-it) | | | other file SHA-256, same planes |
+| 34 | LmProc, `improc verify` | [Smaller corrections of the checks](#34-smaller-corrections-of-the-checks) | 0 → 1 for a `.vsi` with a cut `.ETS` file that Bio-Formats can open; 1 → 0 for one case of `verify` | an output with the record of another series is moved to `_superseded/` | failed in the tables, where they said `ok`, in two rare cases |
 
 ### 27. An incomplete source file is refused
 
@@ -47,10 +48,22 @@ could be black, scrambled or missing (known issue 54).
 - `source_check` in every new `conversion.json`; the new table `source_checks.csv` in `work_dir`; the columns
   `source_check`, `source_check_note` and `second_decoder_reason` in `conversion_log.csv`; a count in `summary.json`;
   and a `WARNING` line where a second decoder exists but could not read the image.
+- **A file that Bio-Formats cannot open does not reach this check in a run with the step `catalog`.** `catalog` opens every
+  file before `convert` does. It lists such a file as `unreadable` in `catalog_files.csv`, with the message of Bio-Formats,
+  writes the line `catalog FAILED: ... vendor file(s) could not be read` and gives exit code 1, as 1.3.0 did. `convert`
+  then has no series of the file: there is no output, no status `REFUSED_INCOMPLETE_SOURCE` and no row in
+  `source_checks.csv`, no message says that the file was cut short, and `convert.on_incomplete_source` changes nothing.
+  The other files are converted. **Expect this for a `.vsi` with an `.ets` file that was cut short:** in the `.ets` files
+  that were looked at, the table of the tiles is at the end, so a copy that stopped early has lost it. Two real `.vsi` were
+  tried; the messages were `EOFException` and `newPosition > limit`. It was also so for 4 of 17 damaged copies of an `.nd2`
+  and 2 of 21 of three `.lif`. A `.vsi` is refused as described above when Bio-Formats can still open it, or when it was cut
+  short after the catalogue was made and `convert` runs without `catalog`.
 
-**What to do.** Copy the file again from where it was first saved, compare the two with a checksum, and run again. To look through
-sources that you converted earlier, use `python -m lmproc.tools.check_sources <folder>`, which converts nothing, or run
-`convert` once more: every source file that is still there is checked, also where the series are already done. If no complete copy exists,
+**What to do.** When `catalog` calls a file `unreadable`, run `python -m lmproc.tools.check_sources` on it or on its
+folder: the line `INCOMPLETE` says that it was cut short, also for a `.vsi`. Copy the file again from where it was first
+saved, compare the two with a checksum, and run again. To look through sources that you converted earlier, use
+`python -m lmproc.tools.check_sources <folder>`, which converts nothing, or run `convert` once more: every source file
+that is still there is checked, also where the series are already done. If no complete copy exists,
 `convert.on_incomplete_source: convert` converts what is there. Do not use the planes at the end of such a file without
 looking at them.
 
@@ -152,10 +165,45 @@ SEmProc) and the OME `UUID` of an LmProc file are computed from it, so both diff
 
 **What you see.** An OME-TIFF, PNG or PDF that 1.3.1 writes never has the same SHA-256 as the one that 1.3.0 wrote from the
 same source, also with `--identical-bytes`. The planes are the same. A re-run with 1.3.1 takes an output of 1.3.0 as
-done by the SHA-256 in its record, as before, unless one of the entries 27 to 32 applies.
+done by the SHA-256 in its record, as before, unless one of the entries 27 to 32 or 34 applies.
 
 **What to do.** Compare the planes, not the files: `plane_sha256` in the `<name>.conversion.json` of both versions holds
 one SHA-256 per plane.
+
+### 34. Smaller corrections of the checks
+
+**What changed.** Eight faults that a review of the code found (known issue 56). None was seen in use.
+
+**What you see.**
+- **An output name that the catalogue now gives to another source file or series** (for example after files were
+  added or removed and `catalog` was run again). When the record under that name has status `ok`, the OME-TIFF and
+  the record are moved to `_superseded/` before the new conversion, with the line `NOT ACCEPTED AS DONE ... the record
+  belongs to a different source or series: it is the conversion of series N of <file>` in `run.log`, as in entry 30.
+  When the new conversion passes, the result is as before. When it fails, the series has the status
+  `FAILED_NOT_CONVERTED` in the tables; before, they gave it as `ok` with the record of the other series. When the new
+  source file is incomplete, the line is `SET ASIDE ...: this output is the image of another source file or series` and
+  the status `REFUSED_INCOMPLETE_SOURCE` (entry 27).
+- **A `.vsi` of which one recorded `.ets` file is gone and another was replaced** is converted again, as in entry 28.
+  Before, it was "already done".
+- **A `.vsi` with pixel files called `.ETS`, or in a deeper folder of `_<stem>_`:** these files are now part of the check
+  of entry 27. `check_sources` gives such a `.vsi` with a file that was cut short as `INCOMPLETE`, and `convert` refuses
+  it (`REFUSED_INCOMPLETE_SOURCE`, exit code 1) when `catalog` could open it; when it could not, the `.vsi` is
+  `unreadable` in the catalogue (entry 27). Without this change the check would give it as complete. A file whose name
+  begins with a dot (`._frame_t_0.ets`, which macOS writes on some disks) is no pixel file. When one `.ets` file cannot be
+  read or a folder cannot be listed, the others are still checked: the `.vsi` is `incomplete` when one of them was cut
+  short, and `not checked` otherwise.
+- **A folder with a failed file of 1.3.0, `tif/x.FAILED.ome.tif`, and a series with the output name `x.FAILED` in the
+  catalogue:** the conversion of `x` leaves that file. The conversion of `x.FAILED` moves it to `_superseded/` and
+  writes its own output. Before, with `--jobs` above 1, the new output of `x.FAILED` could be moved away.
+- **`python -m improc verify`** on a folder with sources called `x.FAILED` and `x.FAILED.FAILED`: no line `MISSING
+  ... tif/_failed/x.FAILED.ome.tif`, and exit code 0, when a later run converted the series; before, exit code 1.
+- **`python -m lmproc.tools.qa_full_run`:** the line `qa_full_run: NOT VERIFIED: ...` and exit code 1 in place of a
+  traceback when the catalogue holds only its header; no traceback when `scale_bars.csv` is empty. The line about a
+  missing table names every step that has to run, for example `--steps convert,render,analyse`.
+
+**What to do.** Nothing, except in the fourth case when the series `x.FAILED` is not converted (a duplicate, or held):
+then move `tif/x.FAILED.ome.tif` away by hand if it is the failed file of `x`. The record of `x` written by 1.3.0 names
+it under `output`, with the status `FAILED_VERIFICATION`.
 
 # From 1.2.0 to 1.3.0
 
