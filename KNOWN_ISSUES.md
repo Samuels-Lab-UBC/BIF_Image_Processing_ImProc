@@ -1,13 +1,13 @@
 # Known issues
 
-This file lists what is known not to work as documented, or not to be checked yet, in ImProc 1.3.0
-(its changes are under "1.3.0" in [CHANGELOG.md](CHANGELOG.md)). It has two parts.
+This file lists what is known not to work as documented, or not to be checked yet, in ImProc 1.3.1
+(its changes are under "1.3.1" in [CHANGELOG.md](CHANGELOG.md)). It has two parts.
 **Open in this release**: each entry states what happens, what the user sees, and what to do until it is fixed.
 **Closed in this release**: one or two lines for each entry that this release fixes or decides, with a link to the
 changelog. The numbers never change and are never reused, so that a number quoted elsewhere keeps pointing at the
 same issue.
 
-Upgrading from 1.2.0 or 1.1.0: [docs/UPGRADING.md](docs/UPGRADING.md) lists every change that alters the result, the
+Upgrading from 1.3.0, 1.2.0 or 1.1.0: [docs/UPGRADING.md](docs/UPGRADING.md) lists every change that alters the result, the
 exit code or an output name of a run that worked in the earlier version, with what the user sees and what to do.
 
 Report a problem that is not listed here at <https://github.com/reillyperovich/ImProc/issues>.
@@ -111,7 +111,7 @@ Report a problem that is not listed here at <https://github.com/reillyperovich/I
   readings agree for 16-bit data and can differ for 8-bit and 32-bit data. Where they differ, the samples move
   between channels from row to row.
 - What the user sees (since 1.2.0): `convert` decodes every `.nd2` series a second time with the `nd2` package and
-  compares every plane (CHANGELOG.md, "Added"). Such a series is written as `<base>.FAILED.ome.tif` with status
+  compares every plane (CHANGELOG.md, "Added"). Such a series is written as `tif/_failed/<base>.ome.tif` with status
   `FAILED_VERIFICATION`; `verification.second_decoder` has status `MISMATCH` and lists the planes with both
   digests; the run ends with exit code 1. 1.1.0 converted the same series with status `ok`.
 - Found so far: in the public `.nd2` test files converted for 1.2.0, one series, of an 8-bit RGB file
@@ -132,10 +132,10 @@ Report a problem that is not listed here at <https://github.com/reillyperovich/I
 - What happens: Bio-Formats 8.0.0 gives some dichroics of a `.czi` file an ID without the `Dichroic:` prefix that the
   OME schema requires. `convert` builds the OME-XML of the output with Bio-Formats, checks it against the OME schema
   with Bio-Formats' validator before writing, and does not verify a conversion whose OME-XML is not valid.
-- What the user sees: `<base>.FAILED.ome.tif` with status `FAILED_VERIFICATION`,
+- What the user sees: `tif/_failed/<base>.ome.tif` with status `FAILED_VERIFICATION`,
   `verification.ome_xml_schema_valid: false` and exit code 1. The pixels are written and both read-backs find every
   plane unchanged; only the metadata is refused. Found in two public `.czi` files so far.
-- Until fixed: the planes of such a `.FAILED.ome.tif` are verified, but its OME-XML is not valid OME, and software
+- Until fixed: the planes of such a file in `tif/_failed/` are verified, but its OME-XML is not valid OME, and software
   that validates it may refuse the file. For a valid file, convert with Bio-Formats 8.3.0 or later outside ImProc.
 
 #### 27. Imaris `.ims`: Bio-Formats 8.0.0 cannot read some files
@@ -292,20 +292,6 @@ Report a problem that is not listed here at <https://github.com/reillyperovich/I
   `--jobs N`, keep N times that memory within the memory of the computer. After every series is converted,
   `tif/_staging/` can be deleted.
 
-#### 46. LmProc `catalog`: a source without one readable file ends in a traceback
-
-- What happens: when the sources of a run hold no file that `catalog` can read (every file is damaged or of a kind
-  that Bio-Formats does not know, or the folders are empty), the catalogue has no series, and the line that reports
-  their number stops the run.
-- What the user sees: `FATAL: run stopped by an exception` in `run.log`, a Python traceback that ends with
-  `AttributeError: 'DataFrame' object has no attribute 'action'`, and exit code 1. The exit code is right (nothing
-  was converted), but the message does not give the cause. `catalog_files.csv` in `work_dir` is written before and
-  names each file, with `file_class` `unreadable` and the reason.
-- Present in 1.2.0; found after 1.2.0. A run in which at least one file can be read is not affected: it lists the
-  unreadable files and ends with exit code 1.
-- Until fixed: read the column `reason` of `catalog_files.csv`; if the table has no rows, check `sources` in the
-  configuration.
-
 #### 48. LmProc `report`: the methods paragraph names the versions of the report run, not of the conversion
 
 - What happens: the version of ImProc, the git commit and the versions of Bio-Formats, JPype, liffile, tifffile,
@@ -353,36 +339,31 @@ Report a problem that is not listed here at <https://github.com/reillyperovich/I
   also in 1.2.0.
 - What the user sees: nothing in the first case; an `ERROR` line and exit code 1 in the second.
 
-#### 52. LmProc: a changed output whose new conversion fails keeps the status `ok` in the tables
+#### 57. LmProc: small points of the check of source files, of `catalog` and of the records
 
-- What happens: a re-run of `convert` finds that an OME-TIFF is not the file that was verified and converts the series
-  again. If that fails (the source cannot be opened, or the Java heap runs out), the changed file and its earlier
-  record, with status `ok`, stay where they are. `render`, `analyse` and `report` go by the record.
-- What the user sees: `run.log` has the lines `NOT ACCEPTED AS DONE` (which says that the present file is moved, and in
-  this case it is not) and `ERROR` for the series, and the exit code is 1. `conversion_log.csv` and `summary.json`
-  count it as `ok`, and its PNG files are rendered. `python -m improc verify <folder>` reports the file as CHANGED.
-- 1.2.0 took such a series as done when the size was the same, with exit code 0 (known issue 38).
-- Until fixed: after exit code 1, look for `NOT ACCEPTED AS DONE` in `run.log`. Move a file that is named there and was
-  not converted again out of `tif/`, or make its source readable and run again.
+Found by reading the code and in tests on a workstation. None writes a wrong image, and none loses a file.
 
-#### 53. LmProc `convert`: a source named `<name>.FAILED` beside `<name>` can lose its OME-TIFF
-
-- What happens: a series that fails a check is written as `tif/<name>.FAILED.ome.tif`. This is also the normal output of
-  a source file that is itself called `<name>.FAILED` (for example `x.lsm` and `x.FAILED.lsm`, both sorted into one
-  output folder). If `<name>` fails a check after `<name>.FAILED` was converted, its failed file takes that place. The
-  good file is moved to `tif/_superseded/`, but its record keeps the status `ok`. It needs both this file name and a
-  failed check. Which file comes first depends on the order in which the folder is read, and with `--jobs` above 1 on
-  which one is finished first.
-- What the user sees: `run.log` has a `FAIL` line for `<name>` and the exit code is 1. Nothing names `<name>.FAILED`:
-  the tables give it as `ok`, its OME-TIFF holds the pixels of `<name>`, and `python -m improc verify` finds no
-  difference, because the manifest lists the file as the run left it. The next run of `convert` names the file as
-  `NOT ACCEPTED AS DONE` and converts it again, and `<name>` can then replace it once more. With `--jobs` above 1, if the
-  file is replaced in the moment between its check and its record, the next run would not notice it either (found by
-  reading the code).
-- Also in 1.2.0, where the next run does not name the file. Reproduced with two files made to have these names and
-  one check made to fail; not seen in use.
-- Until fixed: give no source file a name that ends in `.FAILED` before its extension; rename such a file and convert
-  it again.
+- **An output that was made from an incomplete file and that another program holds open** cannot be moved to
+  `_superseded/` (Windows). Its record then says `REFUSED_INCOMPLETE_SOURCE` and the run names the file in a `WARNING`, but
+  later runs do not try again: the OME-TIFF stays in `tif/`. Until fixed: close the other program and move the file by hand.
+- **`python -m lmproc.tools.check_sources <file>`** with one file that is not a vendor file (a text file, for example) prints
+  `not checked` for it and ends with exit code 0. For a folder that holds only such files it ends with exit code 1, as it
+  should. Until fixed: read the line, not only the exit code, or give the folder.
+- **A `.vsi` whose stack folders hold no `.ets` file** is only counted as `not checked` by `check_sources`: no line names
+  it, and the exit code is 0. Its pixels can be missing, or lie in the `.vsi` itself. `catalog` tells the two apart: a
+  `.vsi` without pixels has the class `header_only` and is listed in `missing_pixel_data.csv`. Until fixed: look there, or
+  for `not checked` in the table that `check_sources --out` writes.
+- **An `.oif` without its folder `<name>.oif.files`** is `unreadable` in `catalog_files.csv`, with a Java message
+  (`FileNotFoundException`), and the exit code is 1. It should be `header_only` with the reason `no .oif.files companion folder`,
+  and be listed in `missing_pixel_data.csv`, where it is not. Also in 1.3.0.
+- **A `<name>.conversion.json` that cannot be moved to `_superseded/`**, because another program holds it open or `meta/`
+  cannot be written to: when an output is not accepted (entry 52) and its new conversion fails too, the earlier record
+  stays, and the tables give the series as `ok` until the next run, although its OME-TIFF was moved to `_superseded/`. The
+  run names the series in `NOT ACCEPTED AS DONE` and `ERROR` lines and ends with exit code 1, and the next run converts
+  it. In 1.3.0 the changed OME-TIFF stayed in `tif/` as well.
+- **A cellSens projection with a record from before 1.0.0**, under a name that the catalogue now gives to another source: when
+  the new source cannot be opened, the earlier record stays with status `ok`. Every release writes the field that such a record
+  lacks (`channel_name_inheritance`). Also in 1.3.0.
 
 ### vEmProc (volume EM)
 
@@ -438,10 +419,142 @@ Report a problem that is not listed here at <https://github.com/reillyperovich/I
 - The conda package `bftools` installs only the POSIX script `showinf` on Windows. The optional SEmProc
   cross-read needs the wrapper described in `docs/emproc/sem/WORKFLOW.md` ("EMPROC_SEM_SHOWINF").
 
+#### 54. LmProc `convert`: a source file that was cut short can give wrong images with status `ok`
+
+Found after the release of 1.3.0. Also in 1.2.0, tried with one `.lif`, `.lsm` and `.czi`; earlier versions were not tried.
+
+- **Fixed in part in 1.3.1** ([docs/UPGRADING.md](docs/UPGRADING.md), entry 27): a
+  `.lif`, `.lsm`, `.czi`, `.nd2` or `.vsi` that is shorter than its own tables say is refused. What stays open:
+  - **a file that was cut short so that Bio-Formats cannot open it is called `unreadable`, not incomplete.** `catalog` opens
+    every file first. It lists such a file as `unreadable` in `catalog_files.csv` with the message of Bio-Formats, and the
+    exit code is 1. No wrong image is written, but `convert` never sees the file, so there is no status
+    `REFUSED_INCOMPLETE_SOURCE` and no word that the file was cut short. This is the usual case for a `.vsi` with a cut
+    `.ets` file: in the `.ets` files that were looked at, the table of the tiles is at the end, so a copy that stopped
+    early has lost it (two real `.vsi` tried, both `unreadable`: `EOFException`, `newPosition > limit`). Until fixed: run
+    `python -m lmproc.tools.check_sources` on every file that the catalogue calls `unreadable`; it gave both as `INCOMPLETE`;
+  - a `.lif` or `.lsm` of full size with an unfilled end is still converted with status `ok` and exit code 0, because a
+    complete file with black pixels at its end looks the same. When 4096 or more bytes at the end are zero, the last
+    lines of `convert`, the column `source_check` of `conversion_log.csv` (`ends in zeros`), `summary.json` and the
+    methods text say so: look at the last planes of these series, or compare the file with the original;
+  - a `.lsm` with compressed pixel data (LZW or Deflate) that is cut inside the last block of pixel data in the file is
+    still converted with status `ok` and exit code 0, with no warning: the tables of the file give the place where
+    each block begins, and the length of a compressed block only for the first plane. The file is refused when it is
+    cut before the place where its last block begins, and when a block begins with 16 zero bytes (that place was never
+    filled; compressed data do not begin so). Zeros further inside a block are seen only as `ends in zeros`, when 4096
+    or more of them reach the end of the file. A `.lsm` without compression has no such limit. In 1,075 public
+    `.lsm` the first image is not compressed in any. The check was tried on one real `.lsm` whose pixel data were compressed for the
+    test, with LZW and with Deflate: it was not refused, all 60 planes were right, and copies that were cut or
+    filled with zeros from 50 % or 95 % on were refused;
+  - an `.nd2` that the recording program did not finish has no index, so the file does not say how many images it
+    should have. It is refused when it ends inside a chunk, or when zeros begin where a chunk should begin and reach
+    the next multiple of 4096 bytes. It is converted with status `ok` and exit code 0, and marked `not closed` with a
+    `WARNING` and the line `convert: LOOK AT ...`, when it is cut exactly between two chunks, or when the zeros after
+    its last whole chunk end before the next multiple of 4096 bytes: images at the end can then be missing, and
+    nothing else says so. An `.nd2` with its index is not concerned;
+  - damage in the middle of a file is not looked for, and `.oib`, `.oir`, `.oif`, `.ims` and the other formats have no such
+    check.
+  - Of the 27 wrong results in the table below, 19 are now refused (all 17 files that were cut short and 2 with an
+    unfilled end) and 8 are converted and marked `ends in zeros` (6 `.lif`, 2 `.lsm`). 7 copies whose planes were right
+    are refused too, because other data are missing in them.
+  - Bytes behind the last data that a file names are no reason to refuse it.
+  - On 1,314 complete public files (`.lif` 499, `.czi` 398, `.nd2` 318, `.lsm` 99) the check refused none. 12 of these
+    `.lif` have zeros up to a multiple of 4096 bytes behind their last block. 48 of the `.lif` and 3 of the `.lsm` are
+    marked `ends in zeros`. In 17 of these `.lif` the zeros begin where a row of the last plane or the last time point
+    begins, as after a recording that was stopped; in the others nothing points to that. Five more public files are not
+    whole. Four are refused: two `.lif` that are cut short (5 of 47 and 18 of 71 images are whole), and two `.czi` of
+    11.5 GB each, in which 2,151 of 16,400 and 173 of 14,555 blocks of pixel data stand behind the end of the file. An
+    `.nd2` that the recording program never finished is converted and marked `not closed`, and all its 141 planes are
+    right.
+  - The check of `.vsi` was tried on complete public `.ets` files, on small files built by the tests, and on a Windows
+    workstation: it called none of 1,582 real files incomplete, 1,238 of them `.vsi` (240 of these have no `.ets` file and are
+    `not checked`, entry 57), and it found the two `.vsi` of which an `.ets` file was cut for the test. The check of a compressed
+    `.lsm` was not tried on a file that a microscope compressed.
+- The points below describe 1.3.0.
+- What happens: where a source file is incomplete, Bio-Formats 8.0.0 can return zeros (black) for the missing bytes
+  instead of an error. `convert` compares the OME-TIFF with that reading, so every check passes. This concerns a copy
+  or download that stopped early, and a file of full size whose end was never filled (some programs reserve the
+  whole size before they copy).
+- What the user sees: nothing. The status is `ok`, the exit code is 0, and `python -m improc verify` finds no difference,
+  because the OME-TIFF is the file that was written. Some planes are black in part or in whole, as a rule the last ones. A
+  `.czi` cut to half its size also lost the last 6 of its 21 Z slices, and a `.nd2` gave scrambled planes of another
+  width and height.
+- Tested with 9 public files (three `.lif`, one each of `.lsm`, `.czi`, `.nd2`, `.oib`, `.oir` and `.ims`). Of each,
+  copies were made that end early or have zeros from that place on, with 50 % to 99.9 % of the file kept or all but the
+  last 4096 bytes. Of these 103 copies, 47 were refused (exit code 1), 29 gave the right planes because the damage lay
+  outside them, and **27 gave wrong planes with status `ok`**:
+
+  | Format | Damaged copies | Wrong planes, status `ok` | Right planes | Refused |
+  |---|---|---|---|---|
+  | `.lif` | 21 | 14 | 5 | 2 |
+  | `.lsm` | 7 | 4 | 3 | 0 |
+  | `.czi` | 7 | 5 | 2 | 0 |
+  | `.nd2` | 17 | 4 | 2 | 11 |
+  | `.oib` | 17 | 0 | 0 | 17 |
+  | `.oir` | 17 | 0 | 13 | 4 |
+  | `.ims` | 17 | 0 | 4 | 13 |
+
+  One file of a format does not show that the format is safe. `.vsi`, `.oif` and the other formats were not tried. Of a
+  FLIM `.lif` only the intensity planes were compared, not the photon data that `analyse` reads.
+- The second decoder does not stop it. For a `.lif` or `.nd2` that was cut short it cannot read the damaged image, which
+  is recorded as `not compared`, with the reason only in `meta/<base>.conversion.json` (`verification.second_decoder`). For a
+  `.lif` of full size whose end holds zeros it reads the same zeros and reports `identical`. The other formats have none.
+- Until fixed: compare each source file with the original, on the microscope computer or wherever it was first saved,
+  before you delete the original. The size in bytes finds a file that was cut short; only a checksum also finds a file
+  of full size with an unfilled end. For a series that is already converted, `source_used_files_sha256` in
+  `meta/<base>.conversion.json` holds the SHA-256 of each source file as ImProc read it. Compute that of the original with
+  `Get-FileHash <file>` (Windows PowerShell), `sha256sum <file>` (Linux) or `shasum -a 256 <file>` (macOS). If they differ,
+  copy the file again and convert it with `--force` (entry 55). Where no original exists, look at the last planes of
+  each stack. If the file was already incomplete when the microscope saved it, the missing planes cannot be recovered.
+
 ## Closed in this release
 
-Each line names what changed; the details are under "1.3.0" in [CHANGELOG.md](CHANGELOG.md), and what a user of 1.2.0
+Each line names what changed; the details are under "1.3.1" in [CHANGELOG.md](CHANGELOG.md), and what a user of 1.3.0
 sees and has to do is in [docs/UPGRADING.md](docs/UPGRADING.md), at the entry given.
+
+- **46.** LmProc `catalog`: sources without one file that can be read end with the line `catalog FAILED: no image
+  series was found` and exit code 1 (entry 31). Up to 1.3.0 the run ended in a traceback with `AttributeError`.
+- **52.** LmProc `convert`: closed, with one case left as it was (entry 30) and one rare case under 57.
+  - Fixed: an output that a re-run does not accept is moved to `_superseded/` before the new conversion, and its
+    record has the status `FAILED_NOT_CONVERTED` until a conversion passes. When the new conversion fails,
+    `conversion_log.csv` and `summary.json` give the series as failed, the line `NOT ACCEPTED AS DONE` in `run.log` gives
+    the path that the file was moved to, and the exit code is 1. Up to 1.3.0 the tables gave the series as `ok`, and
+    the line said that the file is moved when it was not.
+  - Fixed: an output that cannot be moved, because another program holds it open, stays under its name; the tables
+    give the series as failed, not as `ok`.
+  - Not changed: an output of 1.2.0 or earlier whose record holds no SHA-256 and whose source file cannot be opened
+    stays under its name with status `ok` in the tables. The run names it in `run.log` and ends with exit code 1, but
+    no table shows whether the file was changed since it was written.
+- **53.** LmProc `convert`: a file that fails a check goes to `tif/_failed/<base>.ome.tif` (entry 29). Up to 1.3.0 it
+  was `tif/<base>.FAILED.ome.tif`, which is also the output name of a source called `<base>.FAILED`, so it could
+  take the place of a good file. Tested with two real `.czi` files on Linux; on Windows by the unit tests only.
+- **55.** LmProc `convert`: a re-run compares each source file with the SHA-256 in the record and converts a
+  replaced file again (entry 28). `--force` stays necessary for a file replaced by one with the same size and the
+  same time of change; it reads every source file again, so the record holds the SHA-256 of the present file.
+- **56.** Eight smaller points that the last review of 1.3.1 found by reading the code (entry 34). None was seen in
+  use, and none wrote wrong pixels into a file. Each is fixed and has a unit test on files built by the test.
+  - An output name that the catalogue now gives to another source file or series: the output with the earlier record
+    is moved to `_superseded/` before the new conversion, so the tables no longer give the new series as `ok` when
+    that conversion fails or the new source file is refused as incomplete.
+  - A `.vsi` of which one `.ets` file is gone and another was replaced is converted again. A series of which every
+    recorded source file is gone stays done, as before.
+  - Pixel files of a `.vsi` with the extension `.ETS`, or in a deeper folder of `_<stem>_`, are looked at by the check of
+    source files. So are those in a folder that is a link, and those beside one that cannot be read.
+  - With `--jobs`, the new output of a source called `x.FAILED` is no longer taken for the failed file that 1.3.0 left of
+    `x`. What stays: while the catalogue holds a series with the output name `x.FAILED`, a failed file that 1.3.0 left
+    of `x` under that name is not moved by the conversion of `x`. The conversion of `x.FAILED` moves it to
+    `_superseded/`; if that series is not converted (a duplicate, or held), move the file by hand.
+  - `python -m improc verify` no longer reports the failed file of a source called `x.FAILED` as MISSING when there is
+    also a source called `x.FAILED.FAILED`.
+  - `python -m lmproc.tools.qa_full_run` ends with its message and exit code 1, not in a traceback, when
+    `scale_bars.csv` is empty or the catalogue holds only its header, and its message names every step that has to run,
+    `convert` included.
+- In part: **54** (a source file that is shorter than its own tables say is refused; entries 27 and 32). What stays
+  open is under its number above.
+
+## Closed in earlier releases
+
+In 1.3.0 (details under "1.3.0" in [CHANGELOG.md](CHANGELOG.md); the entries given are those of
+[docs/UPGRADING.md](docs/UPGRADING.md)):
 
 - **32.** LmProc `convert`: the second decode of a `.lif` pairs every tile of a tile scan with that tile scan, never
   with a later image of the same name; such tiles are recorded as `not compared` (entry 20). Checked with synthetic
@@ -467,8 +580,6 @@ sees and has to do is in [docs/UPGRADING.md](docs/UPGRADING.md), at the entry gi
   input was (entry 26). **Check every text you took from them.**
 - In part: **45** (a warning, one more attempt and a message that names the Java heap). What stays open is under its
   number above.
-
-## Closed in earlier releases
 
 In 1.2.0 (details under "1.2.0" in [CHANGELOG.md](CHANGELOG.md)):
 
@@ -515,6 +626,10 @@ In 1.1.0: entry 4. In 1.0.1: entry 16.
 - Entries 25 to 27 are faults of Bio-Formats 8.0.0, the decoder that this release pins, and are outside ImProc's
   control: ImProc can find such a fault (by the second decoder, the schema check or a read error) and refuse the
   series, but it cannot decode the file correctly in its place.
+- Whether a source file is complete is asked only of `.lif`, `.lsm`, `.czi`, `.nd2` and `.vsi`, and the answer rests on
+  what the file says about itself (entry 54 gives the limits). `convert` asks it, of the files that `catalog` could open.
+  Of a damaged file that this check does not find, and of every other format, what Bio-Formats returns is taken as the
+  image.
 - A pixel size given in a unit without a fixed length (`pixel`, `reference frame`) is recorded and not compared.
 - The unit tests use synthetic inputs. Validation on vendor files was done outside this repository, on the
   instruments and software versions listed in [docs/INSTRUMENTS.md](docs/INSTRUMENTS.md); other instrument
@@ -526,4 +641,4 @@ In 1.1.0: entry 4. In 1.0.1: entry 16.
   `emproc/sem/hitachi.py`); in `lmproc/flim.py` only the failure paths were read (every exception handler,
   fallback value, skipped channel and early return, and `analyse_lif_flim`), not the fitting. The findings, their
   fixes and tests are in [docs/FAILURE_REVIEW.md](docs/FAILURE_REVIEW.md); those not fixed are entries 21 to 23
-  (entry 20 is decided; see "Closed in earlier releases"). The modules changed for 1.3.0 were not read again as a whole for this question; each change has its own tests.
+  (entry 20 is decided; see "Closed in earlier releases"). The modules changed for 1.3.0 and 1.3.1 were not read again as a whole for this question; each change has its own tests.

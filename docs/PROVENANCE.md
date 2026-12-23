@@ -210,11 +210,16 @@ against the newest manifest that lists it:
   manifests that list it, as it lies in the output folder now (not an archived copy of a table in
   `_superseded/<UTC time>/`): the question is whether the delivered file is still what was written. A file that a
   later run replaced, and lists, is checked against that later manifest only.
-* LmProc `convert` writes a series that fails a check as `<base>.FAILED.ome.tif`. When a later run converts it, that
-  file is moved to `tif/_superseded/` and `<base>.ome.tif` takes its place. The failed file is then not looked for. This
-  holds only while it is gone from its place, its own manifest lists the record of `<base>` and none of a source named
-  `<base>.FAILED`, and a newer manifest lists `<base>.ome.tif`, which is checked like every other file. The other way
-  round (the file that passed was replaced by a failed one) is reported as MISSING.
+* LmProc `convert` writes a series that fails a check as `tif/_failed/<base>.ome.tif` (up to 1.3.0
+  `tif/<base>.FAILED.ome.tif`). When a later run converts it, that file is moved to the `_superseded/` folder beside it
+  and `tif/<base>.ome.tif` is written, or `tif/_failed/<base>.ome.tif` when it fails again. The failed file is then not
+  looked for. This holds only while it is gone from its place, its own manifest lists the record of `<base>` (and, for
+  the older name, none of a source named `<base>.FAILED`), and a newer manifest lists one of these two files, which is
+  checked like every other file. When the later run stopped with an error and wrote neither, the failed file itself must
+  lie in that `_superseded/` folder, with the size and the SHA-256 of its manifest.
+* The other way round is reported as MISSING: a file that passed was moved aside, and the series now has a failed file or
+  none. When the file lies in the `_superseded/` folder beside its place with the listed SHA-256, the line says so:
+  `(a later run moved it to ...)`.
 * Paths are resolved against the output folder of their own manifest, so a file of `work_dir` and a file of
   `output_root` with the same relative path are two files, each checked once.
 * Which manifest is newer: a current manifest is newer than every superseded one. The superseded manifests are
@@ -424,7 +429,7 @@ well as under the name given above.
 ## Version history of the format
 
 * `improc-provenance/1`, `improc-manifest/1`: ImProc 1.0.0 (2026-12-07); unchanged in 1.0.1 and 1.1.0.
-* `improc-provenance/2`, `improc-manifest/2`: ImProc 1.2.0, unchanged in 1.3.0. The record has a fixed key order: the keys
+* `improc-provenance/2`, `improc-manifest/2`: ImProc 1.2.0, unchanged in 1.3.0 and 1.3.1. The record has a fixed key order: the keys
   that are the same in every run, `conversion_id` for conversions, then `run_id`, `install_id`, `created_utc` and
   `config_sha256`, which a run with `--identical-bytes` leaves out. The four run keys are also in the manifest's new
   `run` block, with `identical_bytes`. Each file entry of the manifest gains `class`, and the manifest gains

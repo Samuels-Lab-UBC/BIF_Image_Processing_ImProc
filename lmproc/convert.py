@@ -62,7 +62,7 @@ For every series with action == 'convert' in catalog_series.csv:
        written; the scale bar uses it). Recorded as "pixel_size_check".
     The comparison functions of a., b., e. and f. are in lmproc/verify.py (moved
     there after 1.1.0); this module imports them under the same names.
-    A failure renames the output *.FAILED.ome.tif, and a file that an
+    A failure puts the output into tif/_failed/, and a file that an
     earlier conversion left under the good name is moved to _superseded/,
     so the good name never holds a file whose current record says FAILED.
  4. PROJECTIONS for STEP 3 are accumulated in the same pass (no second read):
@@ -125,14 +125,57 @@ def _rgba_int(rgb):
 
 def move_aside(path: str):
     """Rule: no file is ever deleted. An existing file that would be
-    replaced is moved to <dir>/_superseded/<UTC time>__<name>."""
+    replaced is moved to <dir>/_superseded/<UTC time>__<name>, or to
+    <UTC time>_2__<name>, _3 ... when a file of that name was already moved there in the same second."""
     if not os.path.exists(path):
         return None
     d = os.path.join(os.path.dirname(path), "_superseded")
     os.makedirs(d, exist_ok=True)
-    dst = os.path.join(d, dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "__" + os.path.basename(path))
+    stamp, name = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"), os.path.basename(path)
+    dst, n = os.path.join(d, f"{stamp}__{name}"), 1
+    while os.path.lexists(dst):                   # os.replace would overwrite it
+        n += 1
+        dst = os.path.join(d, f"{stamp}_{n}__{name}")
     os.replace(path, dst)
     return dst
+
+
+def failed_path(out_tif: str) -> str:
+    """Where the file of a series that fails a check goes: tif/_failed/<base>.ome.tif. A folder of its own, because a
+    name in tif/ can be that of another source: up to 1.3.0 the file was tif/<base>.FAILED.ome.tif, which is the
+    output of a source file called <base>.FAILED (KNOWN_ISSUES 53)."""
+    return os.path.join(os.path.dirname(out_tif), "_failed", os.path.basename(out_tif))
+
+
+def path_key(path: str) -> str:
+    """One spelling of a path, to ask whether two paths name the same file."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+CATALOGUE_OUTPUTS = "_catalogue_outputs"         # key of the configuration in the convert step: see failed_path_1_3_0
+
+
+def failed_path_1_3_0(row: dict, outputs_of_the_catalogue=()) -> str | None:
+    """The file that 1.3.0 or earlier left for this series when it failed a check, tif/<base>.FAILED.ome.tif; None
+    when it is not there or can be the output of a source file called <base>.FAILED, which is never touched: the
+    record of this series must name the file and say that it is not verified, no record of a series
+    <base>.FAILED may exist, and the catalogue may give the name to no series (outputs_of_the_catalogue: path_key
+    of the output of every series; the command line passes it as cfg[CATALOGUE_OUTPUTS]). The record of a series
+    is written after its output is in place, so with several workers a missing record does not show that no other
+    worker has just written that output."""
+    old = row["out_tif"][: -len(".ome.tif")] + ".FAILED.ome.tif"
+    meta = os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta", row["out_base"])
+    if not os.path.exists(old) or os.path.exists(meta + ".FAILED.conversion.json") or \
+            path_key(old) in outputs_of_the_catalogue:
+        return None
+    try:
+        with open(meta + ".conversion.json", encoding="utf8") as fh:
+            r = json.load(fh)
+        mine = r["status"] == "FAILED_VERIFICATION" and os.path.basename(str(r["output"]).replace("\\", "/")) == \
+            os.path.basename(old)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return old if mine else None
 
 
 def write_json_atomic(path: str, obj, **dump_args) -> None:
@@ -428,6 +471,109 @@ def _read_plane(src, *a):
 
 # status of the record of a series that was not converted because the Java heap ran out (write_heap_failure_record)
 STATUS_FAILED_JAVA_HEAP = "FAILED_JAVA_HEAP"
+# ... because its source file is incomplete (lmproc/complete.py; write_refusal_record)
+STATUS_REFUSED_SOURCE = "REFUSED_INCOMPLETE_SOURCE"
+# ... yet: a re-run did not accept its output and the conversion that replaces it has not passed
+# (write_not_accepted_record)
+STATUS_FAILED_NOT_CONVERTED = "FAILED_NOT_CONVERTED"
+
+
+def record_path(row: dict) -> str:
+    """meta/<out_base>.conversion.json of a catalogue row."""
+    return os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta", row["out_base"] + ".conversion.json")
+
+
+def write_not_accepted_record(row: dict, why: str, versions: dict):
+    """A re-run does not take the output of this series as done although its record says "ok" (the output or the
+    source is not the file of the record, or the record holds no SHA-256): leave the series as NOT converted on disk
+    before it is converted again, and return where the output went (None: there was none).
+
+    The output is moved to _superseded/, the record too, and a record with STATUS_FAILED_NOT_CONVERTED, the reason
+    and no "output" is written. A conversion that passes replaces it; one that fails, or a run that is stopped,
+    leaves it, so that no table shows the series as converted (KNOWN_ISSUES 52). Nothing is deleted.
+
+    An output that cannot be moved (on Windows, a file that another program holds open) stays under its name. The
+    record is written all the same, and the error is raised again for the line in run.log."""
+    moved, held = None, None
+    try:
+        moved = move_aside(row["out_tif"])
+    except OSError as e:
+        held = e
+    what = "The file was moved aside" if held is None else f"The file could not be moved aside ({held!r})"[:300]
+    _write_no_output_record(row, STATUS_FAILED_NOT_CONVERTED,
+                            f"{why}. {what} and the conversion that replaces it has not passed.",
+                            versions, output_moved_to=moved)
+    if held is not None:
+        raise held
+    return moved
+
+
+def note_failure(row: dict, error: str) -> None:
+    """Add the error of the conversion that did not finish to a record with STATUS_FAILED_NOT_CONVERTED; every
+    other record is left as it is."""
+    path = record_path(row)
+    try:
+        with open(path, encoding="utf8") as fh:
+            rec = json.load(fh)
+        if rec.get("status") != STATUS_FAILED_NOT_CONVERTED:
+            return
+        rec["error"] = error
+        write_json_atomic(path, rec, indent=1, default=str)
+    except (OSError, ValueError, AttributeError):
+        return
+
+
+def _write_no_output_record(row: dict, status: str, reason: str, versions: dict, **more) -> None:
+    """Write <name>.conversion.json for a series without an output: it has `status` and `reason` and no "output", so
+    no step takes the series as converted and the next run tries again. An earlier record is moved to _superseded/."""
+    path = os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta", row["out_base"] + ".conversion.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    move_aside(path)
+    write_json_atomic(path, {
+        "status": status, "reason": reason, **more,
+        "failed_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "source": row["path"], "source_series": int(row["series"]), "versions": versions,
+    }, indent=1, default=str)
+
+
+def has_output(row: dict) -> bool:
+    """Whether the output of an earlier conversion is under its name together with a record."""
+    rec = os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta", row["out_base"] + ".conversion.json")
+    return os.path.exists(rec) and os.path.exists(row["out_tif"])
+
+
+def is_of_another_series(row: dict) -> bool:
+    """Whether the record under the output name of this series has status "ok" and is that of another source file or
+    series (the catalogue gave the name to this one since; see resume_state)."""
+    try:
+        with open(record_path(row), encoding="utf8") as fh:
+            r = json.load(fh)
+        return r.get("status") == "ok" and (not _same_source(r.get("source"), row)
+                                            or r.get("source_series") != int(row["series"]))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def write_refusal_record(row: dict, reason: str, source_check: dict, versions: dict, set_aside: bool) -> str:
+    """Record that a series was not converted because its source file is incomplete; return what became of an earlier
+    output: "none" (there was none), "set aside", "held" (it could not be moved and is still under its name) or "kept".
+
+    set_aside: the output was made from this same incomplete file, so it can hold wrong planes, or it is the image of
+    another source file or series. It is moved to
+    _superseded/ like every replaced file and the record says why. Otherwise an earlier output stays with its
+    record, untouched: it was made from another state of the source file, which may have been complete."""
+    had = has_output(row)
+    if had and not set_aside:
+        return "kept"
+    moved, held = None, None
+    try:
+        moved = move_aside(row["out_tif"]) if had else None
+    except OSError as e:                          # on Windows, a file that another program holds open
+        held = f"{e!r}"[:300]
+    _write_no_output_record(row, STATUS_REFUSED_SOURCE, reason, versions, source_check=source_check,
+                            **({"output_set_aside": moved} if moved else {}),
+                            **({"output_not_moved": held} if held else {}))
+    return "held" if held else "set aside" if had else "none"
 
 
 def write_heap_failure_record(row: dict, reason: str, error: str, step: str, jvm_heap, jvm_max_heap_bytes: int,
@@ -440,24 +586,18 @@ def write_heap_failure_record(row: dict, reason: str, error: str, step: str, jvm
     converts it. An earlier record is moved to _superseded/ first. "kept": the output of an earlier conversion is
     under its name together with its record; both are left as they are (as for every other error of a
     conversion), and nothing is written."""
-    meta_dir = os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta")
-    path = os.path.join(meta_dir, row["out_base"] + ".conversion.json")
-    if os.path.exists(path) and os.path.exists(row["out_tif"]):
+    if has_output(row):
         return "kept"
-    os.makedirs(meta_dir, exist_ok=True)
-    move_aside(path)
-    write_json_atomic(path, {
-        "status": STATUS_FAILED_JAVA_HEAP, "reason": reason, "error": error, "step": step,
-        "jvm_heap": jvm_heap, "jvm_max_heap_bytes": int(jvm_max_heap_bytes) or None,
-        "ome_xml_characters": ome_xml_characters,
-        "failed_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "source": row["path"], "source_series": int(row["series"]), "versions": versions,
-    }, indent=1, default=str)
+    _write_no_output_record(row, STATUS_FAILED_JAVA_HEAP, reason, versions, error=error, step=step,
+                            jvm_heap=jvm_heap, jvm_max_heap_bytes=int(jvm_max_heap_bytes) or None,
+                            ome_xml_characters=ome_xml_characters)
     return "written"
 
 
-def convert_series(src: Source, row: dict, cfg: dict, source_hashes: dict, versions: dict) -> dict:
-    """Convert one catalogued series. Returns the report dict (also saved)."""
+def convert_series(src: Source, row: dict, cfg: dict, source_hashes: dict, versions: dict,
+                   source_check: dict | None = None) -> dict:
+    """Convert one catalogued series. Returns the report dict (also saved). source_check: what lmproc/complete.py
+    found for the source file; it is written into the record."""
     t_start = time.time()
     set_step(STEP_METADATA)
     s = int(row["series"])
@@ -489,8 +629,10 @@ def convert_series(src: Source, row: dict, cfg: dict, source_hashes: dict, versi
     os.makedirs(stage, exist_ok=True)
     tmp = os.path.join(stage, os.path.basename(out_tif))
     proj_tmp = os.path.join(stage, base + ".proj.npz")
-    for p in (tmp, proj_tmp, out_tif[: -len(".ome.tif")] + ".FAILED.ome.tif"):
-        move_aside(p)                       # never delete
+    for p in (tmp, proj_tmp, failed_path(out_tif),
+              failed_path_1_3_0(row, cfg.get(CATALOGUE_OUTPUTS) or ())):
+        if p:
+            move_aside(p)                   # never delete
 
     # Conversion identifier: the same source files, series and version give the same id, in any run and
     # folder. The source's own SHA-256 when the caller passes none (direct calls; the command line always does).
@@ -652,7 +794,8 @@ def convert_series(src: Source, row: dict, cfg: dict, source_hashes: dict, versi
         raise
     proj_save.result()                      # raises what the save raised: no proj.npz, no converted series
     set_step(STEP_RECORDS)
-    final = out_tif if ver["passed"] else out_tif[: -len(".ome.tif")] + ".FAILED.ome.tif"
+    final = out_tif if ver["passed"] else failed_path(out_tif)
+    os.makedirs(os.path.dirname(final), exist_ok=True)
     # The record of an earlier conversion is moved aside BEFORE the new file takes its name: from here until the
     # new record is written the series has no record, so a run that stops in between leaves a file that a re-run
     # converts again ("no conversion record"), never a new file described by the old record.
@@ -678,6 +821,7 @@ def convert_series(src: Source, row: dict, cfg: dict, source_hashes: dict, versi
         # still has both (already_done)
         "output": final, "output_bytes": os.path.getsize(final), "output_sha256": output_sha256,
         "source": row["path"], "source_series": s, "source_used_files_sha256": source_hashes,
+        "source_check": source_check or {"outcome": "not checked", "reason": "no check was made"},
         "series_info": info, "channels": chans, "enriched": filled,
         # per axis: the pixel size in the OME-XML (micrometres) and its source: "bioformats" (the value of the
         # source as Bio-Formats gives it), "vendor" (a vendor value that filled an empty field) or "none"
@@ -816,7 +960,12 @@ def resume_state(row: dict, output_root: str | None = None) -> tuple:
             # converted before the CSMIP channel-name rule (lmproc/csmip.py)
             return False, "converted before the channel-name rule of cellSens projections"
         if not _same_source(r.get("source"), row) or r.get("source_series") != int(row["series"]):
-            return False, "the record belongs to a different source or series"
+            # an "ok" record under this output name is the conversion of another series: the output is not the
+            # image of this one, and the command line moves it aside before it converts (RESUME_OTHER_SERIES)
+            if r.get("status") == "ok":
+                return False, (f"{RESUME_OTHER_SERIES}: it is the conversion of series {r.get('source_series')} of "
+                               f"{r.get('source')}")
+            return False, f"the record has status {r.get('status')!r} and belongs to a different source or series"
         if r.get("status") != "ok":
             return False, f"the record has status {r.get('status')!r}"
         size = os.path.getsize(row["out_tif"])
@@ -855,8 +1004,52 @@ def resume_state(row: dict, output_root: str | None = None) -> tuple:
         return False, f"the record or the output could not be read ({e!r})"
 
 
+def recorded_sources(row: dict) -> dict:
+    """{path now: (path in the record, SHA-256 in the record)} of the source files of this series, from its conversion
+    record. Files beside the main file (the .ets files of a .vsi) are looked for beside it, so an archive that was
+    moved as a whole is found. {} when there is no record or it holds none."""
+    try:
+        rp = os.path.join(os.path.dirname(os.path.dirname(row["out_tif"])), "meta", row["out_base"] + ".conversion.json")
+        with open(rp, encoding="utf8") as fh:
+            r = json.load(fh)
+        home = os.path.dirname(str(r["source"]))
+        now = os.path.dirname(str(row["path"]))
+        return {os.path.normpath(os.path.join(now, os.path.relpath(p, home))): (p, sha)
+                for p, sha in (r.get("source_used_files_sha256") or {}).items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def source_state(row: dict, known, digest) -> tuple:
+    """("same" | "changed" | "not compared", text): whether the source files of a converted series are still the files
+    that were converted, by the SHA-256 in its record.
+
+    known(path, size, mtime) gives a SHA-256 that an earlier run computed for a file of this path, size and time of
+    change (source_hashes.csv), or None; digest(path) reads the file. A file is read only when no earlier digest
+    fits, so an archive that nobody touched, or that was moved with its times, costs no reading. Every recorded file
+    is looked at: "changed" when one that can be read differs, also beside one that is not there. "not compared":
+    the record holds no digest, or a file is not there now and no other differs; such a series is taken as done, as
+    before."""
+    recorded = recorded_sources(row)
+    if not recorded:
+        return "not compared", "the record holds no SHA-256 of the source"
+    not_read = None
+    for path, (was, want) in recorded.items():
+        try:
+            st = os.stat(path)
+            got = known(path, st.st_size, st.st_mtime) or known(was, st.st_size, st.st_mtime) or digest(path)
+        except OSError as e:
+            not_read = not_read or f"{path}: {e.strerror or e}"
+            continue
+        if got != want:
+            return "changed", f"{RESUME_SOURCE_CHANGED}: {path} has SHA-256 {got}, the record has {want}"
+    return ("not compared", not_read) if not_read else ("same", "")
+
+
 # reasons of resume_state that the command line reports: an output with an "ok" record that is not accepted
 RESUME_CHANGED = "the output is not the file that was verified"
+RESUME_SOURCE_CHANGED = "the source file is not the file that was converted"
+RESUME_OTHER_SERIES = "the record belongs to a different source or series"
 RESUME_NO_HASH = "the record holds no SHA-256 of the output (written by 1.2.0 or earlier)"
 # reason of a series taken as done on the evidence of a run manifest (manifest_evidence); logged too
 RESUME_ADOPTED = "the record held no SHA-256; the output has the size and SHA-256 listed by the run manifest"
