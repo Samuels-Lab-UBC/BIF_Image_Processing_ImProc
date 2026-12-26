@@ -1,9 +1,9 @@
-# ImProc 1.3.1 at the UBC Bioimaging Facility: quick start
+# ImProc 1.4.0 at the UBC Bioimaging Facility: quick start
 
 For staff and users of the UBC Bioimaging Facility (BIF). This repository is the facility copy of
-[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.3.1 (tag `bif-v1.3.1`): the code, tests,
-configuration templates and environments are those of ImProc v1.3.1, unchanged. The earlier copies are the tags
-`bif-v1.3.0`, `bif-v1.2.0` and `bif-v1.0.0`. The facility copy adds this page,
+[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.4.0 (tag `bif-v1.4.0`): the code, tests,
+configuration templates and environments are those of ImProc v1.4.0, unchanged. The earlier copies are the tags
+`bif-v1.3.1`, `bif-v1.3.0`, `bif-v1.2.0` and `bif-v1.0.0`. The facility copy adds this page,
 the instrument and compute notes in [../UBC_RESOURCES.md](../UBC_RESOURCES.md), and a section in the README.
 
 ImProc is licensed under the Apache License, Version 2.0 ([LICENSE](../../LICENSE), [NOTICE](../../NOTICE)): you may
@@ -33,7 +33,7 @@ ImProc runs on the CPU; it does not need the GPU. Any Windows, macOS or Linux co
 ## 1. Get the code (once per release)
 
 ```bat
-git clone --branch bif-v1.3.1 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
+git clone --branch bif-v1.4.0 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
 ```
 
 Run every command below from that folder (the one that holds `README.md`).
@@ -57,8 +57,15 @@ micromamba run -n emproc-<you> python -m unittest discover -s tests/improc -t .
 micromamba run -n emproc-<you> python -m unittest discover -s tests/tools -t .
 ```
 
-An environment made for 1.2.0 or 1.3.0 can be used as it is: the environment files have not changed. LmProc takes Java and
-Bio-Formats only from the environment that runs it, so use the one made from `environment-lmproc.yml` for LmProc.
+**If you have an environment of an earlier copy:** the one for vEmProc and SEmProc can be used as it is. The one for LmProc needs
+one more package, h5py. Make it again with the command above, or add the package to it:
+
+```powershell
+micromamba run -n lmproc-<you> python -m pip install h5py==3.16.0
+```
+
+LmProc takes Java and Bio-Formats only from the environment that runs it, so use the one made from `environment-lmproc.yml`
+for LmProc.
 
 Each command must end in `OK`; a few tests that need another operating system or an optional package may be
 reported as skipped. The number of tests in each suite is given in the table "The three arms" of the
@@ -93,29 +100,48 @@ nothing started.
 
 Instrument specifics that matter: record SoRa versus 50 µm disk for every SpinSR image; Crossbeam voxel size is read
 from each run (never assumed); Hitachi SU8700 images need their `[SemImageFile]` sidecar next to them; Dragonfly macros
-run inside Dragonfly only ([macros/emproc/README.md](../../macros/emproc/README.md)). For a `.vsi` whose `.ets`
-files lie in several `stack*` folders, the conversion identifier leaves out repeated file names; check such a source
-against the digests in `meta/<base>.conversion.json` ([KNOWN_ISSUES.md](../../KNOWN_ISSUES.md), entry 29).
+run inside Dragonfly only ([macros/emproc/README.md](../../macros/emproc/README.md)).
 
-New in 1.3.1, for LmProc:
+New in 1.4.0, for LmProc. The entries named here are those of [KNOWN_ISSUES.md](../../KNOWN_ISSUES.md), unless another
+document is named:
 
-- **Check your source files once.** 1.3.0 and earlier could convert a file that was cut short, for example by a copy that
-  stopped early, with status `ok` and with black, scrambled or missing planes. Run
+- **Check your earlier results once.** 1.3.1 and earlier could give wrong numbers with status `ok`. For `.vsi` files of the
+  SpinSR and `.lif` files of the Stellaris, run all steps once on your earlier output folder, with the source files in their
+  places: `python -m lmproc --config <your yaml>`. The images are kept, and these results are made again:
+  - the saturated fraction of images with 12 or 14 bits, in which saturated voxels were counted as 0 (entry 100);
+  - the laser lines of a sequential `.lif` scan, which could be those of the first sequence for every channel (entry 102);
+  - the lifetimes that ImProc fitted to FLIM images of a `.lif`. They could be those of the last region drawn in LAS X, or the
+    other one of two solutions with the same curve (entries 108 and 109). Every FLIM image is fitted again once, which takes
+    one to several minutes each.
+- **If the folder also holds `.czi` or `.ims` files, or if you use `lmproc.qc`,** do not start with that run. First read the table
+  "Check your earlier results once" in the [release notes](https://github.com/reillyperovich/ImProc/releases/tag/v1.4.0): the
+  order of the steps matters there.
+- **Dye names and excitation wavelengths inside the OME-TIFF of a confocal `.lif`,** as Fiji, napari and QuPath show them, could
+  be those of another channel (entry 101). If you use them, convert these files again:
+  `--steps catalog,convert --match "[.]lif$" --force`, then `--steps render,analyse,report`.
+- **After a new fit in LAS X,** save the `.lif` and run all steps. All images of that file are analysed again
+  ([docs/UPGRADING.md](../UPGRADING.md), entry 75).
+- **More runs end with exit code 1,** because the tables no longer say `ok` for an image that is gone or for figures of an earlier
+  conversion. The reason is in `run.log` and in the tables of `reports/`.
+- **Do not work in a copied output folder without `catalog`.** `convert`, `render` and `analyse` refuse it, because the catalogue
+  still names the images of the original. Run all steps, with the source files in their places ([docs/UPGRADING.md](../UPGRADING.md), entry 47).
+
+Since 1.3.1, for LmProc:
+
+- **Check your source files once,** if you have not done so with 1.3.1. 1.3.0 and earlier could convert a file that was cut short,
+  for example by a copy that stopped early, with status `ok` and with black, scrambled or missing planes. Run
   `python -m lmproc.tools.check_sources <folder>` on your source folders. It changes no file. Copy each file that it calls
   `INCOMPLETE` again from the microscope computer, and convert it once more (entry 54).
 - **A file that was cut short is refused**, with the status `REFUSED_INCOMPLETE_SOURCE` and exit code 1. A `.vsi` with an
-  `.ets` file that was cut short is called `unreadable` by `catalog` instead; `check_sources` tells you whether that is the
-  reason. A file that is marked `ends in zeros` was converted: look at its last planes, or compare the file with the original.
+  `.ets` file that was cut short is usually called `unreadable` by `catalog`, which now says that this is the reason. A file that
+  is marked `ends in zeros` was converted: look at its last planes, or compare the file with the original.
 - **A replaced source file is noticed**, and its series are converted again. Outputs that are no longer accepted are moved to
   `tif/_superseded/`; an image that fails a check is in `tif/_failed/` ([docs/UPGRADING.md](../UPGRADING.md), entries 27 to 34).
-- **After exit code 1**, look in `run.log` for `FAIL`, `ERROR` and `NOT ACCEPTED AS DONE`. The tables now give
-  such a series as failed too, with rare exceptions (entry 57). One of them is a run with `--force`: if it has an `ERROR` line
-  for a series, run again without `--force`.
 
 Since 1.3.0, for LmProc:
 
 - **Continuing a folder that 1.2.0 made.** Keep its `improc_manifest.json` files and `_superseded` folders until your
-  first run with 1.3.1: they are the evidence that the finished files are unchanged. That run reads every output once.
+  first run with this copy: they are the evidence that the finished files are unchanged. That run reads every output once.
   Without them, and for files of 1.0.0, the series are converted again ([docs/UPGRADING.md](../UPGRADING.md)).
 - **Several files at a time.** `--jobs N` converts N source files at once. Each job needs the memory of a whole run, and
   one file alone gains nothing. The machine is shared: start with `--jobs 2`
