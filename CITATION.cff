@@ -2,11 +2,11 @@
 # GitHub reads this file for "Cite this repository". Validated against the CFF 1.2.0 schema.
 cff-version: 1.2.0
 message: >-
-  If you use this software, please cite it as below. A manuscript describing ImProc is in
-  preparation; once it is published, please cite it as well. If ImProc is the only
-  quantitative analysis of your microscopy research, consider inviting Reilly Perovich as a
-  co-author on your paper or other output, in addition to citing ImProc. These requests are
-  not conditions of the Apache License, Version 2.0.
+  If you use this software, please cite it as below. A preprint that describes ImProc is in
+  preparation. Once it is public, please cite it as well as the software. If ImProc is the
+  only analysis of your microscopy images, or the only way you made figures from them, please
+  consider inviting Reilly Perovich as a co-author on your paper or other output, in addition
+  to citing ImProc. These are requests, not conditions of the Apache License, Version 2.0.
 title: "ImProc: checked, repeatable processing of light- and electron-microscopy image data"
 type: software
 authors:
@@ -15,8 +15,8 @@ authors:
     orcid: "https://orcid.org/0009-0002-2767-9060"
 repository-code: "https://github.com/reillyperovich/ImProc"
 license: Apache-2.0
-version: "1.4.0"
-date-released: 2026-12-26
+version: "1.4.1"
+date-released: 2026-12-27
 # Zenodo DOI for all versions (always resolves to the latest release). Each release also has its
 # own DOI, listed under identifiers.
 doi: 10.5281/zenodo.24947971
