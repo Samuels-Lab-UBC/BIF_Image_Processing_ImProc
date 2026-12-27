@@ -1,9 +1,9 @@
-# ImProc 1.4.0 at the UBC Bioimaging Facility: quick start
+# ImProc 1.4.1 at the UBC Bioimaging Facility: quick start
 
 For staff and users of the UBC Bioimaging Facility (BIF). This repository is the facility copy of
-[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.4.0 (tag `bif-v1.4.0`): the code, tests,
-configuration templates and environments are those of ImProc v1.4.0, unchanged. The earlier copies are the tags
-`bif-v1.3.1`, `bif-v1.3.0`, `bif-v1.2.0` and `bif-v1.0.0`. The facility copy adds this page,
+[ImProc](https://github.com/reillyperovich/ImProc), frozen at ImProc v1.4.1 (tag `bif-v1.4.1`): the code, tests,
+configuration templates and environments are those of ImProc v1.4.1, unchanged. The earlier copies are the tags
+`bif-v1.4.0`, `bif-v1.3.1`, `bif-v1.3.0`, `bif-v1.2.0` and `bif-v1.0.0`. The facility copy adds this page,
 the instrument and compute notes in [../UBC_RESOURCES.md](../UBC_RESOURCES.md), and a section in the README.
 
 ImProc is licensed under the Apache License, Version 2.0 ([LICENSE](../../LICENSE), [NOTICE](../../NOTICE)): you may
@@ -19,7 +19,8 @@ release: [KNOWN_ISSUES.md](../../KNOWN_ISSUES.md).
 | Image-processing PC | NVIDIA RTX 4000 Ada (20 GiB), 255 GiB RAM, 32 logical CPUs, Windows 11 Pro for Workstations | **LmProc** (IXplore SpinSR `.vsi`/`.ets`, Stellaris 8 DIVE `.lif`, FLIM); **SEmProc** |
 | Dragonfly PC | NVIDIA RTX A5500 (24 GiB), 128 GiB RAM, 80 logical CPUs, Windows 11 Pro for Workstations, Dragonfly installed | **vEmProc** (Crossbeam 350 FIB-SEM volumes, Dragonfly `.ORSSession`, the Dragonfly export macro); **SEmProc** |
 
-ImProc runs on the CPU; it does not need the GPU. Any Windows, macOS or Linux computer with the environment works too.
+ImProc runs on the CPU; it does not need the GPU. Any Windows or Linux computer with the environment works too;
+on Macs with Apple silicon only the tests with small files have run.
 
 ## Ground rules on shared machines
 
@@ -33,7 +34,7 @@ ImProc runs on the CPU; it does not need the GPU. Any Windows, macOS or Linux co
 ## 1. Get the code (once per release)
 
 ```bat
-git clone --branch bif-v1.4.0 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
+git clone --branch bif-v1.4.1 --depth 1 https://github.com/Samuels-Lab-UBC/BIF_Image_Processing_ImProc.git <your folder>\ImProc
 ```
 
 Run every command below from that folder (the one that holds `README.md`).
@@ -57,8 +58,9 @@ micromamba run -n emproc-<you> python -m unittest discover -s tests/improc -t .
 micromamba run -n emproc-<you> python -m unittest discover -s tests/tools -t .
 ```
 
-**If you have an environment of an earlier copy:** the one for vEmProc and SEmProc can be used as it is. The one for LmProc needs
-one more package, h5py. Make it again with the command above, or add the package to it:
+**If you have an environment of an earlier copy:** the one for vEmProc and SEmProc can be used as it is. So can the one for
+LmProc, when it is of the copy `bif-v1.4.0`. That of an older copy needs one more package, h5py. Make it again with the command above, or
+add the package to it:
 
 ```powershell
 micromamba run -n lmproc-<you> python -m pip install h5py==3.16.0
@@ -102,20 +104,41 @@ Instrument specifics that matter: record SoRa versus 50 µm disk for every SpinS
 from each run (never assumed); Hitachi SU8700 images need their `[SemImageFile]` sidecar next to them; Dragonfly macros
 run inside Dragonfly only ([macros/emproc/README.md](../../macros/emproc/README.md)).
 
-New in 1.4.0, for LmProc. The entries named here are those of [KNOWN_ISSUES.md](../../KNOWN_ISSUES.md), unless another
+New in 1.4.1. Please use no earlier copy any more: this one corrects pixel sizes, scale bars and pictures that earlier copies could write
+wrongly with the status `ok`. Most images are right. The [release notes](https://github.com/reillyperovich/ImProc/releases/tag/v1.4.1)
+name every kind of file concerned.
+
+- **Run it once over your earlier results.** Put the microscope files in the folders where they were, then run all steps:
+  `python -m lmproc --config <your yaml>`, and for scanning electron micrographs `python -m emproc.sem --config <your yaml> --steps all`.
+  If the folder also holds `.lsm` files, or if you use `lmproc.qc`, first read "Check your earlier results once" in the release notes: the
+  order of the steps matters there.
+- **LmProc: read `run.log` after that run.** `NOT ACCEPTED AS DONE` and `analysed again` name the images that were made again, and why. When
+  the reason is a pixel size, a scale bar or the pixels, do not use the earlier pictures, and correct the lengths that you measured in them.
+  `ERROR`, `SET ASIDE` and `FAIL` name files that are refused now, because they are incomplete or wrong.
+- **What this can concern at the facility:**
+  - `.vsi` of the SpinSR whose folder with the `.ets` files was not copied, or not whole: another image's size and scale bar, or missing
+    images. Always copy the `.vsi` together with its folder;
+  - `.lif` of the Stellaris: the scale bar of lifetime maps that LAS X calculated with binning (2 times too long), lifetimes that LAS X
+    calculated for a stack, and the time courses of wavelength scans, which `analyse` no longer makes;
+  - SU8700 pictures: the scale bar was right, but its box could cover a part of the microscope's own scale;
+  - any picture that was cropped, resized or renamed after it was saved, and images less than 128 pixels high or wide.
+- **LmProc compares the pixel size with a second reading of the file, where the file gives one.** A `WARNING` in `run.log`, and the words
+  `NOT COMPARED` in the tables, name the other images. Compare their scale bar with the software of the microscope. A size that was set wrongly at
+  the microscope cannot be found by any program.
+- **vEmProc:** run `session-read`, `morpho`, `traced` and `truez` again on finished sessions. Up to 1.4.0, regions in volumes of more than
+  4.3 billion voxels could lose voxels.
+- **After you replaced a source file, run all steps,** not single ones.
+
+Since 1.4.0, for LmProc. The entries named here are those of [KNOWN_ISSUES.md](../../KNOWN_ISSUES.md), unless another
 document is named:
 
-- **Check your earlier results once.** 1.3.1 and earlier could give wrong numbers with status `ok`. For `.vsi` files of the
-  SpinSR and `.lif` files of the Stellaris, run all steps once on your earlier output folder, with the source files in their
-  places: `python -m lmproc --config <your yaml>`. The images are kept, and these results are made again:
+- **If you have not run 1.4.0 over your earlier results,** the run above also makes these again. 1.3.1 and earlier could give wrong
+  numbers with status `ok` for `.vsi` files of the SpinSR and `.lif` files of the Stellaris:
   - the saturated fraction of images with 12 or 14 bits, in which saturated voxels were counted as 0 (entry 100);
   - the laser lines of a sequential `.lif` scan, which could be those of the first sequence for every channel (entry 102);
   - the lifetimes that ImProc fitted to FLIM images of a `.lif`. They could be those of the last region drawn in LAS X, or the
     other one of two solutions with the same curve (entries 108 and 109). Every FLIM image is fitted again once, which takes
     one to several minutes each.
-- **If the folder also holds `.czi` or `.ims` files, or if you use `lmproc.qc`,** do not start with that run. First read the table
-  "Check your earlier results once" in the [release notes](https://github.com/reillyperovich/ImProc/releases/tag/v1.4.0): the
-  order of the steps matters there.
 - **Dye names and excitation wavelengths inside the OME-TIFF of a confocal `.lif`,** as Fiji, napari and QuPath show them, could
   be those of another channel (entry 101). If you use them, convert these files again:
   `--steps catalog,convert --match "[.]lif$" --force`, then `--steps render,analyse,report`.
